@@ -121,6 +121,44 @@ class StudioTests(unittest.TestCase):
             self.assertEqual(maintenance.main(['--data',str(self.base),*args]),code,out.getvalue())
         return json.loads(out.getvalue()) if not code else out.getvalue()
 
+    def test_card_stage_active_and_stopped(self):
+        def job(ctx):
+            ctx.progress('核对分镜',4)
+            ctx.call('screenplay','text',{})
+        self.job=job
+        self.fake.prepare=self.hold
+        self.create()
+        self.assertTrue(self.ready.wait(3))
+        card,=self.s.list_works()['items']
+        self.assertEqual((card['activity'],card['stage'],card['progress']),('制作中','编写分镜',4))
+        self.s.action(self.w,'pause')
+        paused,=self.s.list_works()['items']
+        self.assertEqual(paused['activity'],'已暂停')
+        self.assertNotIn('stage',paused)
+        self.s.action(self.w,'cancel')
+        self.assertEqual(self.s.list_works()['items'][0]['activity'],'已取消')
+
+    def test_card_pending_remote_result_is_not_local_completion(self):
+        def job(ctx):
+            ctx.progress('制作镜头',64)
+            ctx.call('private-node','video',{})
+        def poll():
+            self.hold()
+            return done()
+        self.job=job
+        self.fake.reply=lambda:dict(status='pending',task_id='private-task')
+        self.fake.query=poll
+        self.create()
+        self.assertTrue(self.ready.wait(3))
+        card,=self.s.list_works()['items']
+        self.assertEqual((card['activity'],card['stage'],card['progress']),('等待结果','生成镜头',64))
+        self.assertNotIn('private-',str(card))
+        self.go.set()
+        self.await_row(phase='done')
+        finished,=self.s.list_works()['items']
+        self.assertNotIn('activity',finished)
+        self.assertEqual(finished['progress'],100)
+
     def test_identity_pagination_delete_restore_shared(self):
         self.job = lambda c:None
         ids=[]

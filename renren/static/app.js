@@ -45,9 +45,9 @@ function toast(message) {
   toastTimer = setTimeout(() => show($("#toast")), 4200);
 }
 
-async function request(path, body) {
+async function request(path, body, signal) {
   const response = await fetch(path, {
-    mode: "same-origin", redirect: "error", cache: "no-store",
+    mode: "same-origin", redirect: "error", cache: "no-store", signal,
     ...(body !== undefined && {
       method: "POST", headers: {"Content-Type": "application/json", "X-CSRF-Token": info.csrf},
       body: JSON.stringify(body)
@@ -121,8 +121,12 @@ async function refresh(reset = false) {
     $("#tools").append($("#create"));
     $("#prev").disabled = $("#next").disabled = true;
   }
+  // Only list reads have a deadline. Never cancel or re-send a production POST.
+  const controller = new AbortController();
+  const deadline = setTimeout(() => controller.abort(), 8000);
   try {
-    const result = await request("/api/works?page=" + page + "&size=12&trash=" + Number(trash));
+    const result = await request("/api/works?page=" + page + "&size=12&trash=" + Number(trash),
+                                 undefined, controller.signal);
     if (number !== fetchNumber) return;
     $("#warning").hidden = true;
     page = result.page;
@@ -138,6 +142,7 @@ async function refresh(reset = false) {
     const buttonHome = $(!trash && !result.total ? "#invite" : "#tools");
     if ($("#create").parentElement !== buttonHome) buttonHome.append($("#create"));
     const grid = $("#grid");
+    const checked = new Date().toTimeString().slice(0, 8);
     const old = new Map(Array.from(grid.children, el => [el.dataset.id, el]));
     result.items.forEach((item, index) => {
       const signature = JSON.stringify([trash, item, pending.has(item.id)]);
@@ -151,6 +156,8 @@ async function refresh(reset = false) {
         el = fresh;
       }
       if (el !== grid.children[index]) grid.insertBefore(el, grid.children[index] || null);
+      // Update just the local sync clock on unchanged cards, preserving keyboard focus.
+      el.syncStatus?.(checked);
       old.delete(item.id);
     });
     old.forEach(el => el.remove());
@@ -158,10 +165,12 @@ async function refresh(reset = false) {
     pollTimer = setTimeout(() => refresh(), active ? 1800 : 12500);
   } catch (e) {
     if (number !== fetchNumber) return;
+    for (const el of $("#grid").children) el.syncStatus?.(null);
     $("#warning span").textContent = message(e);
     $("#warning").hidden = false;
     pollTimer = setTimeout(() => refresh(), 12500);
   } finally {
+    clearTimeout(deadline);
     if (number === fetchNumber) $("#loading").hidden = true;
   }
 }
@@ -230,12 +239,30 @@ function card(item) {
   caption.dataset.action = "detail";
   caption.title = item.title;
   el.append(caption);
-  if (item.state === "working" && !trash) {
-    const progress = node("progress");
-    progress.max = 100;
-    if (Number.isFinite(item.progress)) progress.value = item.progress;
-    progress.setAttribute("aria-label", "制作进度");
-    el.append(progress);
+  if (!trash && item.state !== "done") {
+    const status = node("div", null, "activity");
+    const summary = [item.activity, item.stage].filter(Boolean).join(" · ");
+    const label = node("span", summary);
+    status.append(label);
+    el.append(status);
+    if (item.state === "working") {
+      const clock = node("time");
+      clock.title = "上次从本机工作室获取状态的时间";
+      status.append(clock);
+      const progress = node("progress");
+      progress.max = 100;
+      if (Number.isFinite(item.progress)) progress.value = Math.max(0, Math.min(99, item.progress));
+      progress.title = "按制作阶段估算，等待期间不会自动增加";
+      progress.setAttribute("aria-label", "制作阶段进度");
+      el.append(progress);
+      el.syncStatus = checked => {
+        status.className = checked ? "activity active" : "activity stale";
+        label.textContent = checked ? summary : "暂时无法更新进度";
+        if (checked) clock.textContent = checked + " 刷新";
+        progress.hidden = !checked;
+        progress.setAttribute("aria-valuetext", label.textContent);
+      };
+    }
   }
   return el;
 }

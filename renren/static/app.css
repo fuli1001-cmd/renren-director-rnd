@@ -57,7 +57,7 @@ svg { width:20px; height:20px; fill:none; stroke:currentColor; stroke-linejoin:r
 .pager .icon { border:1px solid var(--edge); width:36px; min-height:36px; border-radius:9px }
 .pager .icon:disabled { opacity:.35 }
 #page { min-width:54px; text-align:center }
-#grid { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:24px 20px }
+#grid { display:grid; align-items:start; grid-template-columns:repeat(4,minmax(0,1fr)); gap:24px 20px }
 .card { min-width:0; border-radius:15px; border:1px solid #303642; padding:0; position:relative; overflow:hidden; background:var(--paper) }
 .card.failed { border-color:#f27579; box-shadow:0 0 0 1px #f27579 }
 .frame { background:radial-gradient(ellipse at 50% 5%,#353d4f,#141b27); position:relative; aspect-ratio:16/10; display:grid; place-items:center }
@@ -75,7 +75,13 @@ svg { width:20px; height:20px; fill:none; stroke:currentColor; stroke-linejoin:r
 .frame [data-action="purge"]:hover,.frame [data-action="trash"]:hover { color:#ff9c9f }
 .caption { display:block; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; text-align:left; width:100%; height:55px; padding:0 16px; border-radius:0 }
 .caption:focus-visible { outline-offset:-3px }
-progress { display:block; position:absolute; inset:auto 0 0; height:3px; width:100%; border:none; appearance:none; background:#ffffff0a; color:var(--gold) }
+.activity { display:flex; flex-wrap:wrap; align-items:center; gap:2px 8px; margin:-5px 14px 14px; font-size:13px; color:var(--sub) }
+.activity time { margin-left:auto; font-size:11px; font-variant-numeric:tabular-nums; color:var(--sub) }
+.activity.active { color:var(--gold) }
+.activity.active span::before { content:""; display:inline-block; width:7px; height:7px; margin-right:7px; border-radius:50%; background:currentColor; vertical-align:2px; animation:pulse 1.5s ease-in-out infinite alternate }
+.activity.stale,.failed .activity { color:var(--red) }
+@keyframes pulse { to { opacity:.42; box-shadow:0 0 0 4px #ffce862b } }
+progress { display:block; height:5px; width:calc(100% - 28px); margin:-4px 14px 15px; overflow:hidden; border-radius:4px; border:none; appearance:none; background:#ffffff1c; color:var(--gold) }
 progress::-webkit-progress-bar { background:transparent }
 progress::-webkit-progress-value { background:var(--gold) }
 progress::-moz-progress-bar { background:var(--gold) }

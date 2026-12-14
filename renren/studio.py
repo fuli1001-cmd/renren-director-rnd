@@ -82,6 +82,45 @@ def display(w):
     return 'working'
 
 
+# Card labels are deliberately public and finite: never display node names,
+# prompt text, task IDs or provider messages from the ledger.
+STAGES = {
+    '核对分镜':'核对分镜', '分镜预演':'分镜预演', '模拟试拍':'模拟试拍',
+    '模拟制作':'模拟制作', '剪辑与导出':'剪辑导出', '检查模拟文件':'检查样片',
+    '检查参考与制作条件':'准备素材', '预演镜序和节奏':'预演分镜',
+    '试拍关键镜头':'试拍镜头', '制作镜头':'生成镜头',
+    '剪辑和核对实际声音':'剪辑与校音', '检查成片':'检查成片',
+}
+REQUEST_STAGES = {'image':'生成参考图', 'vision':'检查画面', UPLOAD:'上传首帧',
+                  'tts':'合成旁白', 'asr':'识别对白', 'alignment':'对齐字幕'}
+
+
+def card_activity(db, w, active):
+    state = display(w)
+    if w['trash'] or state == 'done':
+        return {}
+    if state != 'working':
+        label = {'paused':'已暂停', 'failed':'制作中断', 'blocked':'等待处理',
+                 'deleting':'正在删除'}[state]
+        if w['intent'] == 'CANCEL':
+            label = '已取消'
+        elif w['proposal'] and w['block'] == 'reconfirm':
+            label = '等待确认'
+        return {'activity':label}
+    if w['id'] not in active:
+        return {'activity':'排队中'}
+    stage = STAGES.get(w['phase'].removeprefix('making:'), '准备制作')
+    attempt = db.execute("""SELECT node,kind,state FROM attempts
+                         WHERE work=? AND state IN ('sending','pending')
+                         ORDER BY stamp DESC LIMIT 1""", (w['id'],)).fetchone()
+    if attempt:
+        stage = {'screenplay':'编写分镜', 'board:review':'审核分镜'}.get(
+            attempt['node'], REQUEST_STAGES.get(attempt['kind'], stage))
+        if attempt['state'] == 'pending':
+            return {'activity':'等待结果', 'stage':stage}
+    return {'activity':'制作中', 'stage':stage}
+
+
 def actions(w):
     if w['deleting']:
         return ['purge']
@@ -353,6 +392,9 @@ class Studio:
     def list_works(self, page=1, size=12, trash=False):
         require(type(page) is int and page>0 and type(size) is int and 1<=size<=50,
                 '页码应为正整数，每页应为 1 至 50 条。','invalid_page',400)
+        # Snapshot the running workers before entering the database transaction.
+        with self.cv:
+            active = frozenset(self.active)
         with self.store.tx(False) as db:
             total = db.execute('SELECT count(*) FROM works WHERE trash=? AND created IS NOT NULL',
                                (bool(trash),)).fetchone()[0]
@@ -363,7 +405,7 @@ class Studio:
                        LIMIT ? OFFSET ?""",(bool(trash),size,(page-1)*size))
             items = [dict(id=w['id'],title=w['title'],state=display(w),actions=actions(w),
                           thumbnail=f"/api/works/{w['id']}/media/thumb" if w['thumb'] else None,
-                          progress=w['progress']) for w in rows]
+                          progress=w['progress'], **card_activity(db,w,active)) for w in rows]
         return dict(page=page,size=size,total=total,items=items)
 
     def detail(self, wid):

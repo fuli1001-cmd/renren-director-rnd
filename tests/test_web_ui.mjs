@@ -6,13 +6,19 @@ import vm from "node:vm";
 import {randomUUID} from "node:crypto";
 const app = readFileSync(new URL("../renren/static/app.js", import.meta.url), "utf8");
 class Element {
-  constructor() { this.children = []; this.value = ""; this.dataset = {}; this.options = []; }
+  constructor(tag) { this.tag = tag; this.children = []; this.value = ""; this.dataset = {}; this.options = []; }
   get textContent() { return this.text + this.children.map(c => c.textContent).join(""); }
   set textContent(s) { this.text = s; this.children = []; }
   text = "";
   append(...nodes) { this.children.push(...nodes); }
   replaceChildren() { this.children = []; }
-  setAttribute() {}
+  setAttribute(key, value) { this[key] = value; }
+  insertBefore(el) { this.children.push(el); }
+  contains() { return false; }
+  replaceWith(el) {
+    const cards = get("#grid").children;
+    cards[cards.indexOf(this)] = el;
+  }
   querySelectorAll() { return []; }
   querySelector() { return null; }
   showModal() { this.open = true; }
@@ -28,18 +34,20 @@ function get(key) {
 }
 function setForm(obj) { for (const k of Object.keys(obj)) get("#"+k).value = obj[k]; }
 const requests = [];
+let list = () => Promise.resolve({items:[],page:1,total:0,size:12});
 let publicInfo = {csrf:"test",mode:"mock"};
 function fetch(path, config) {
   const body = config.body && JSON.parse(config.body);
   const send = data => ({ok:true, json:() => data});
   if (path === "/api/info") return Promise.resolve(send(publicInfo));
-  if (path.startsWith("/api/works?")) return Promise.resolve(send({items:[],page:1,total:0,size:12}));
+  if (path.startsWith("/api/works?")) return list(config.signal).then(send);
   if (path === "/api/invalidate") return Promise.resolve(send(body));
   return new Promise((resolve,reject) => requests.push({path,body,reply:data=>resolve(send(data)),reject}));
 }
-const document = {querySelector:get, createElement:()=>new Element(), addEventListener() {}};
-const ctx = vm.createContext({document,window:{scrollTo(){}},crypto:{randomUUID},fetch,
-                                 setTimeout(){},clearTimeout(){}});
+const document = {querySelector:get, createElement:tag=>new Element(tag), createElementNS:(_,tag)=>new Element(tag), addEventListener() {}};
+let deadline;
+const ctx = vm.createContext({document,AbortController,window:{scrollTo(){}},crypto:{randomUUID},fetch,
+                                 setTimeout(fn, ms){ if (ms === 8000) deadline = fn; },clearTimeout(){}});
 vm.runInContext(app,ctx);
 await new Promise(resolve=>setImmediate(resolve));
 const submit = () => get("#creator").onsubmit({preventDefault(){}});
@@ -126,3 +134,44 @@ for (const [mode, video_service, flag, expected] of [
 }
 console.log("Passed: pre-confirmation upload disclosure only for explicitly enabled live APIMart.");
 
+
+// The displayed clock tracks successful list reads, not provider progress.
+const refresh = () => vm.runInContext("refresh()",ctx);
+const item = {id:"work",title:"门把上的手",state:"working",activity:"排队中",progress:null,actions:["pause"]};
+const listing = async () => ({items:[item],page:1,total:1,size:12});
+list = listing;
+await refresh();
+const currentCard = () => get("#grid").children[0];
+const bar = () => currentCard().children.find(el => el.tag === "progress");
+assert.match(currentCard().textContent,/排队中/);
+assert.equal(bar().value,"");
+Object.assign(item, {activity:"等待结果",stage:"生成镜头",progress:64});
+await refresh();
+const waiting = currentCard();
+assert.match(waiting.textContent,/等待结果 · 生成镜头.*[0-9:]{8} 刷新/);
+assert.equal(bar().value,64);
+assert.equal(bar()["aria-valuetext"],"等待结果 · 生成镜头");
+const previousTime = waiting.children.at(-2).children.at(-1).textContent;
+list = signal => new Promise((resolve,reject) => signal.addEventListener("abort",reject));
+const stalled = refresh();
+deadline();
+await stalled;
+assert.equal(get("#warning").hidden,false);
+assert.match(waiting.textContent,/暂时无法更新进度/);
+assert.doesNotMatch(waiting.textContent,/等待结果/);
+assert.ok(waiting.textContent.includes(previousTime));
+assert.equal(bar().hidden,true);
+list = listing;
+await refresh();
+assert.equal(currentCard(),waiting);
+assert.match(waiting.textContent,/等待结果 · 生成镜头/);
+assert.equal(bar().hidden,false);
+assert.equal(bar().value,64);
+for (const [state,activity] of [["paused","已暂停"],["failed","制作中断"],["blocked","等待处理"],["done",""]]) {
+  Object.assign(item,{state,activity,stage:null,actions:[]});
+  await refresh();
+  assert.ok(currentCard().textContent.includes(activity));
+  assert.equal(bar(),undefined);
+  assert.doesNotMatch(currentCard().textContent,/刷新/);
+}
+console.log("Passed: queued, stage, wait, deadline, reconnect without fake progress, pause, failure, blocked, done.");
