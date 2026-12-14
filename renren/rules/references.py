@@ -7,8 +7,8 @@ from uuid import uuid4
 from .. import audio, providers, media
 from ..errors import Problem
 from ..storage import private_file, fingerprint
-from .contract import checked_file, local, mark, encoded
-from .board import first_frame_for, inspect, insist
+from .contract import checked_file, local, mark, encoded, schema
+from .board import first_frame_for, inspect, insist, GATE
 
 
 FIRST_FRAME_CHECKS = ("首帧构图、起始状态和揭晓时点",
@@ -90,21 +90,18 @@ def preflight(ctx, board, ratio, style):
         provider.preflight_reference_plan(cfg, refs)
         video = {"duration":shot["duration_ms"]//1000, "ratio":ratio, "audio":shot["audio"],
                  "refs":[dict(r,path="provider-results/dry.png") for r in refs],"prompt":shot["description"]}
-        if frame:
-            reuse = _exact_passed_opening(ctx,shot) if refs[0].get("temporary_upload") else None
-            ctx.preflight("video",video,**({"reuse_key":reuse} if reuse else {}))
-        else:
-            provider.preflight(cfg,"video",video)
+        reuse = _exact_passed_opening(ctx,shot) if frame and refs[0].get("temporary_upload") else None
+        ctx.preflight("video",video,**({"reuse_key":reuse} if reuse else {}))
         for line in shot["lines"]:
             if line["delivery"] == "narration":
-                provider.preflight(cfg,"tts",{"text":line["text"], "voice":narrator(cfg)})
+                ctx.preflight("tts",{"text":line["text"], "voice":narrator(cfg)})
         if shot["audio"] or shot["lines"]:
-            provider.preflight(cfg,"asr",{"path":"planned.wav"})
-    visual = {"instructions":"检查画面","images":["planned"],"input":"检查"}
-    provider.preflight(cfg,"vision",visual)
+            ctx.preflight("asr",{"path":"planned.wav"})
+    visual = {"instructions":"检查画面","images":["planned"],"input":"检查","schema":schema(GATE)}
+    ctx.preflight("vision",visual)
     if len(board["scenes"]) > 1:
         # Final cross-scene review examines actual frames, unlike the earlier text-only board review.
-        provider.preflight(cfg,"vision",dict(visual,complex=True))
+        ctx.preflight("vision",dict(visual,complex=True))
     wanted = {(r["asset"],r["view"]) for s in board["shots"] for r in s["uses"]}
     need_generate = need_edit = False
     for card in board["assets"]:
@@ -114,9 +111,9 @@ def preflight(ctx, board, ratio, style):
             need_generate |= ordered[0] not in mapped
             need_edit |= any(pair not in mapped for pair in ordered[1:])
     if need_generate:
-        provider.preflight(cfg,"image",{"prompt":"视角","ratio":ratio})
+        ctx.preflight("image",{"prompt":"视角","ratio":ratio})
     if need_edit:
-        provider.preflight(cfg,"image",{"prompt":"补充视角","images":["planned"],"ratio":ratio})
+        ctx.preflight("image",{"prompt":"补充视角","images":["planned"],"ratio":ratio})
     return mapped
 
 

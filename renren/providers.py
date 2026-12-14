@@ -204,9 +204,10 @@ def first_frame_preflight(config, payload):
     p = {**payload, "refs": [{"type":"image", "role":"first_frame", "path":"plan.png",
                               "upload_receipt": {}}]}
     p.pop("temporary_first_frame", None)
-    _preflight(config, "video", p, trial=False)
-    _preflight(config, _UPLOAD_KIND,
+    video = _preflight(config, "video", p, trial=False)
+    upload = _preflight(config, _UPLOAD_KIND,
                {"path":"plan.png", "source_sha256":"0"*64, "source_version":"plan"}, trial=False)
+    return video | upload
 
 
 def preflight_reference_plan(config, refs):
@@ -373,7 +374,7 @@ def preflight(config, kind, payload):
         if payload.get("refs"):
             _blocked("临时首帧不能与其它参考素材混用。")
         return first_frame_preflight(config, payload)
-    _preflight(config, kind, payload, trial=False)
+    return _preflight(config, kind, payload, trial=False)
 
 
 def _preflight(config, kind, payload, *, trial):
@@ -408,6 +409,7 @@ def _preflight(config, kind, payload, *, trial):
     if kind == "tts" and payload["voice"] not in settings.get("voices", []):
         _blocked("所选音色尚未核验。")
     _credential(settings)
+    return required
 
 
 def _done(result, usage=None, request_id=None):
@@ -886,12 +888,18 @@ def submit(config, kind, payload, root, *, before_send=None):
     return _submit_authorized(config, kind, payload, root, before_send, trial=False)
 
 
+def is_strict_sol(config, kind, payload):
+    """Only the plain-text capability exercised by a successful estimate."""
+    return (kind == "text" and isinstance(payload, dict) and not payload.get("complex")
+            and profile(config, kind, payload) == "sol" and not payload.get("images")
+            and "images_sha256" not in payload and "refs" not in payload
+            and _strict_schema_supported(payload.get("schema")))
+
+
 def preflight_estimate(config, kind, payload):
-    """Only the draft's Sol strict text; it verifies the reply in the same call."""
-    if (kind != "text" or not isinstance(payload, dict) or payload.get("complex")
-            or payload.get("images") or "images_sha256" in payload or "refs" in payload
-            or not _strict_schema_supported(payload.get("schema"))):
-        _invalid("预估只能提交符合格式的文字请求。")
+    """For intake or its verified same-work capability only; always check the new schema."""
+    if not is_strict_sol(config, kind, payload):
+        _invalid("只能提交符合格式的纯文字请求。")
     _preflight(config, kind, payload, trial=True)
 
 

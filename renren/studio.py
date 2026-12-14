@@ -661,6 +661,18 @@ class Context:
         self.trial = trial
         self.scoped_trial = bool(trial and scoped_trial)
         self.scope = encode(draft[:2]) if draft else (trial or 'production')
+        # Refresh evidence only, never the actual routes or the cache identity of prior work.
+        self._snapshot = self.config
+        if not trial and not draft and self.config.get('mode')=='live' and studio.config.get('mode')=='live':
+            from . import providers
+            if studio.providers is providers:
+                self.config = json.loads(w['config'])
+                for route,settings in self.config.get('providers',{}).items():
+                    evidence = studio.config.get('providers',{}).get(route,{}).get('evidence',{})
+                    signature = providers.capability_fingerprint(self.config,route)
+                    if (evidence.get('configuration_sha256')==signature and
+                            providers.capability_fingerprint(studio.config,route)==signature):
+                        settings['evidence'] = evidence
 
     def _check(self,db):
         require(not self.studio.stop.is_set(),'服务正在停止。','interrupted')
@@ -838,14 +850,13 @@ class Context:
                 '当前设置和作品确认均须允许同一 APIMart 的首帧图片上传。','upload_disabled')
         return signature(snapshot,'apimart')
 
-    def _local_capability(self,route):
+    def _local_capability(self,route,required):
         if not self.trial and self.config.get('mode')=='live':
             from . import providers
             if self.studio.providers is providers:
-                declared = self.config['providers'][route]['evidence']['live']
                 signature = providers.capability_fingerprint(self.config,route)
                 with self.tx(False) as db:
-                    require(set(declared)<=reviewed(db,route,signature),
+                    require(required<=reviewed(db,route,signature),
                             '本机没有与该服务配置匹配的已复核试验，请先核对能力和数据目录。',
                             'trial_required')
 
@@ -867,10 +878,10 @@ class Context:
                         if files and all(fingerprint(private_file(self.root,p))==sha for p,sha in files.items()):
                             return  # This accepted take does not need a new reference transmission.
             self._apimart_config()
-            self.studio.providers.first_frame_preflight(self.config,dict(payload,refs=[]))
+            required = self.studio.providers.first_frame_preflight(self.config,dict(payload,refs=[]))
+            self._local_capability(route,required)
         else:
-            self.studio.providers.preflight(self.config,kind,payload)
-        self._local_capability(route)
+            self._preflight_request(route,kind,payload)
 
     def _image_source(self,db,key,version,visiting=None):
         visiting = visiting or set()
@@ -992,8 +1003,8 @@ class Context:
         with self.tx(False) as db:
             proof = self._frame_proof(db,frame['node'],frame['version'],frame['review'],frame['review_version'])
             require(frame==proof,'首帧的素材版本或校验值已改变。','upload_source')
-        self.studio.providers.first_frame_preflight(self.config,dict(payload,refs=[]))
-        self._local_capability('apimart')
+        required = self.studio.providers.first_frame_preflight(self.config,dict(payload,refs=[]))
+        self._local_capability('apimart',required)
         key = 'apimart-upload:'+digest([signature,frame['sha256']])
         upload = dict(path=frame['path'],source_sha256=frame['sha256'],source_version=frame['version'])
         with self.studio.upload_keys[hash((self.work_id,key))%len(self.studio.upload_keys)]:
@@ -1037,12 +1048,76 @@ class Context:
         if not kind.startswith('local:'):
             for name in payload.get('images',[]):
                 files[name] = fingerprint(private_file(self.root,name))
-        return digest([kind,self.scope,self.config,payload,deps,files])
+        return digest([kind,self.scope,self._snapshot,payload,deps,files])
 
-    def _is_live_estimate(self,key,kind):
+    def _confirmed_intake(self,db):
+        """The confirmed, non-simulated estimate proves only strict text on its Sol route."""
         from . import providers
-        return (self.draft and not self.trial and key=='intake' and kind=='text'
-                and self.config.get('mode')=='live' and self.studio.providers is providers)
+        if providers.capability_fingerprint(self.config,'sol') != providers.capability_fingerprint(
+                self.studio.config,'sol'):
+            return False
+        # A time-only proposal carries its parent's story/plan, not a new intake.
+        eid,seen,original = self.confirmed,set(),None
+        while eid and eid not in seen:
+            seen.add(eid)
+            item = db.execute("""SELECT e.*, d.parent FROM estimates e JOIN drafts d
+                ON d.work=e.work AND d.draft=e.draft AND d.latest=e.id AND d.revision=e.revision
+                WHERE e.id=? AND e.work=? AND e.confirmed IS NOT NULL""",(eid,self.work_id)).fetchone()
+            if not item:
+                return False
+            data = json.loads(item['data'])
+            content = [data.get(k) for k in ('form','plan','style','title')]
+            if original is not None and content!=original:
+                return False
+            if item['parent'] and item['revision']==0:
+                eid,original = item['parent'],content
+                continue
+            break
+        else:
+            return False
+        scope = encode([item['draft'],item['revision']])
+        intake,plan = self._head(db,'intake'),self._head(db,'estimate')
+        if (not intake or not plan or intake['review'] or plan['review'] or
+                intake['work']!=self.work_id or plan['work']!=self.work_id or
+                intake['scope']!=scope or plan['scope']!=scope or
+                intake['kind']!='text' or intake['status']!='passed' or not intake['result'] or
+                plan['kind']!='local:local' or plan['status']!='done' or not plan['result'] or
+                json.loads(plan['deps'])!={'intake':intake['id']} or
+                json.loads(plan['result']).get('plan')!=data.get('plan') or
+                data.get('plan',{}).get('simulation') is not False):
+            return False
+        payload = json.loads(intake['inputs'])
+        payload.pop('deps',None)
+        if (not providers.is_strict_sol(self.config,'text',payload) or
+                intake['identity']!=digest(['text',scope,self._snapshot,payload,{},{}])):
+            return False
+        row = db.execute("""SELECT i.evidence FROM attempts a JOIN inspections i
+            ON i.work=a.work AND i.node=a.node AND i.version=a.version
+            WHERE a.work=? AND a.version=? AND a.node='intake' AND a.kind='text'
+            AND a.route='sol' AND a.state='done' AND a.counted=1 AND i.passed=1""",
+            (self.work_id,intake['id'])).fetchone()
+        return bool(row and json.loads(row['evidence']).get('simulation') is False)
+
+    def _use_estimate(self,key,kind,payload):
+        from . import providers
+        if (self.trial or kind!='text' or self.config.get('mode')!='live'
+                or self.studio.providers is not providers):
+            return False
+        if self.draft:
+            return key=='intake'
+        if not providers.is_strict_sol(self.config,kind,payload):
+            return False
+        with self.tx(False) as db:
+            self._check(db)
+            return self._confirmed_intake(db)
+
+    def _preflight_request(self,route,kind,payload,*,key=None):
+        if self._use_estimate(key,kind,payload):
+            self.studio.providers.preflight_estimate(self.config,kind,payload)
+            return True
+        required = self.studio.providers.preflight(self.config,kind,payload)
+        self._local_capability(route,required)
+        return False
 
     def _execute(self,key,inputs,fn,kind,*,frame=None):
         wid = self.work_id
@@ -1103,11 +1178,7 @@ class Context:
                 frame = temporary
             route,bucket = ('local','local') if fn else self._route(kind,runtime)
             if not fn:
-                if self._is_live_estimate(key,kind):
-                    studio.providers.preflight_estimate(self.config,kind,runtime)
-                else:
-                    studio.providers.preflight(self.config,kind,runtime)
-                    self._local_capability(route)
+                use_estimate = self._preflight_request(route,kind,runtime,key=key)
             with studio.governor.slot(bucket,self.check,remote=not fn) as stats:
                 ver = uid()
                 with self.tx() as db:
@@ -1125,7 +1196,8 @@ class Context:
                     with self.tx() as db:
                         self._record(db,ver,result,hashes)
                 else:
-                    result = self._submit(key,ver,kind,runtime,route,bucket,frame=frame,upload_key=upload_key)
+                    result = self._submit(key,ver,kind,runtime,route,bucket,frame=frame,
+                                          upload_key=upload_key,use_estimate=use_estimate)
             if not fn and isinstance(result,Pending):
                 if self.scoped_trial:
                     return result  # Drop the private staged link before waiting for remote output.
@@ -1150,7 +1222,7 @@ class Context:
         group = 'text' if kind=='vision' else kind
         return route, digest([service,account,group])[:32]
 
-    def _submit(self,key,ver,kind,payload,route,bucket,*,frame=None,upload_key=None):
+    def _submit(self,key,ver,kind,payload,route,bucket,*,frame=None,upload_key=None,use_estimate=False):
         wid,studio = self.work_id,self.studio
         attempt = uid()
         # Store the intent in FULL synchronous storage before crossing the
@@ -1184,6 +1256,8 @@ class Context:
                     v = self._head(db,key)
                     require(not started and v and v['id']==ver and not v['review'],
                             '当前请求已经停止。','interrupted')
+                    if use_estimate and not self.draft:
+                        require(self._confirmed_intake(db),'预估记录已变化，未发送。','provider_capability')
                     if frame:
                         self._apimart_config()
                         require(frame==self._frame_proof(db,frame['node'],frame['version'],
@@ -1196,7 +1270,7 @@ class Context:
                 started = not handshake
                 yield  # Outbound bytes only. Neither the DB nor pause waits for a response.
         try:
-            send = (studio.providers.submit_estimate if self._is_live_estimate(key,kind)
+            send = (studio.providers.submit_estimate if use_estimate
                     else studio.providers.submit)
             if 'before_send' in inspect.signature(send).parameters:
                 response = send(self.config,kind,payload,self.root,before_send=before_send)
