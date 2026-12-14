@@ -1,0 +1,181 @@
+{
+  "mode": "mock",
+  "video_provider": "apimart",
+  "providers": {
+    "sol": {
+      "model": "gpt-6.2-sol",
+      "key_env": "OPENAI_API_KEY",
+      "evidence": {
+        "configuration_sha256": null,
+        "documented": [
+          "text",
+          "structured_output",
+          "vision"
+        ],
+        "contract": [
+          "text",
+          "vision",
+          "structured_output"
+        ],
+        "account": [],
+        "live": []
+      }
+    },
+    "astra": {
+      "model": "gpt-6.2-astra",
+      "key_env": "OPENAI_API_KEY",
+      "evidence": {
+        "configuration_sha256": null,
+        "documented": [
+          "text",
+          "structured_output",
+          "vision"
+        ],
+        "contract": [
+          "text",
+          "vision",
+          "structured_output"
+        ],
+        "account": [],
+        "live": []
+      }
+    },
+    "sunburst": {
+      "model": "gpt-image-2.6-sunburst",
+      "key_env": "OPENAI_API_KEY",
+      "evidence": {
+        "configuration_sha256": null,
+        "documented": [
+          "image_generation",
+          "image_edit"
+        ],
+        "contract": [
+          "image_generation",
+          "image_edit"
+        ],
+        "account": [],
+        "live": []
+      }
+    },
+    "flare": {
+      "model": "gpt-image-2.6-flare",
+      "key_env": "OPENAI_API_KEY",
+      "evidence": {
+        "configuration_sha256": null,
+        "documented": [
+          "image_generation",
+          "image_edit"
+        ],
+        "contract": [
+          "image_generation",
+          "image_edit"
+        ],
+        "account": [],
+        "live": []
+      }
+    },
+    "apimart": {
+      "model": "seedance-2.0",
+      "key_env": "APIMART_API_KEY",
+      "evidence": {
+        "configuration_sha256": null,
+        "documented": [
+          "video_720p",
+          "portrait",
+          "landscape",
+          "native_audio",
+          "silent_video",
+          "reference_image",
+          "reference_audio",
+          "reference_video",
+          "first_frame",
+          "last_frame",
+          "temporary_image_upload",
+          "temporary_first_frame"
+        ],
+        "contract": [
+          "video_720p",
+          "portrait",
+          "landscape",
+          "native_audio",
+          "silent_video",
+          "reference_image"
+        ],
+        "account": [],
+        "live": []
+      },
+      "download_hosts": [],
+      "reference_hosts": [],
+      "media_refs": {},
+      "temporary_image_upload": false
+    },
+    "ark": {
+      "model": "doubao-seedance-2-0-260128",
+      "key_env": "ARK_API_KEY",
+      "evidence": {
+        "configuration_sha256": null,
+        "documented": [
+          "video_720p",
+          "portrait",
+          "landscape",
+          "native_audio",
+          "silent_video",
+          "reference_image",
+          "reference_audio",
+          "reference_video",
+          "first_frame",
+          "last_frame"
+        ],
+        "contract": [
+          "video_720p",
+          "portrait",
+          "landscape",
+          "native_audio",
+          "silent_video",
+          "reference_image"
+        ],
+        "account": [],
+        "live": []
+      },
+      "download_hosts": [],
+      "reference_hosts": [],
+      "media_refs": {}
+    },
+    "asr": {
+      "model": "doubao-streaming-asr-2.0",
+      "key_env": "DOUBAO_ASR_API_KEY",
+      "evidence": {
+        "configuration_sha256": null,
+        "documented": [
+          "streaming_asr",
+          "stable_utterances",
+          "timestamps"
+        ],
+        "contract": [
+          "streaming_asr",
+          "stable_utterances",
+          "timestamps"
+        ],
+        "account": [],
+        "live": []
+      },
+      "resource_id": "volc.seedasr.sauc.duration"
+    },
+    "tts": {
+      "model": "seed-tts-2.0",
+      "key_env": "DOUBAO_TTS_API_KEY",
+      "evidence": {
+        "configuration_sha256": null,
+        "documented": [
+          "tts"
+        ],
+        "contract": [
+          "tts"
+        ],
+        "account": [],
+        "live": []
+      },
+      "voices": []
+    }
+  }
+}

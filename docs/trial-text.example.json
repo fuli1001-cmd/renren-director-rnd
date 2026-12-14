@@ -1,0 +1,17 @@
+{
+  "kind": "text",
+  "payload": {
+    "instructions": "只返回符合给定结构的 JSON。若输入表明蓝盒已经合上，则 ok 为 true；否则为 false。只返回 ok。",
+    "input": "虚构的测试句：学徒把蓝盒合上。",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        }
+      },
+      "required": ["ok"],
+      "additionalProperties": false
+    }
+  }
+}

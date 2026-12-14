@@ -1,0 +1,2 @@
+# Optional; required only for live Doubao ASR. Core app has no Python dependencies.
+websockets==16.0

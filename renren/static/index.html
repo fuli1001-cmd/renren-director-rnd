@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>人人导演 · 作品库</title>
+  <link rel="icon" href="/mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <svg xmlns="http://www.w3.org/2000/svg" class="sprite" aria-hidden="true">
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></symbol>
+    <symbol id="i-film" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M7 3v18M17 3v18M7 12h10M3 8h4m-4 4h4m-4 4h4M17 8h4m-4 4h4m-4 4h4"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M9 5V3h6v2M5 6l1 13q0 2 2 2h8q2 0 2-2l1-13M10 10v7m4-7v7"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="i-prev" viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></symbol>
+    <symbol id="i-next" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+    <symbol id="i-restore" viewBox="0 0 24 24"><path d="M4 4v6h6M4 10a8.5 8.5 0 1 1 1 7"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></symbol>
+    <symbol id="i-srt" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="M6 12h5m3 0h4M6 16h2m3 0h7"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path fill="currentColor" d="M6 4.5q0-1.5 1.5-.7l13 7.5q1.2.7 0 1.4l-13 7.5q-1.5.8-1.5-.7z"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><path fill="currentColor" d="M6 4h4v16H6zm8 0h4v16h-4z"/></symbol>
+    <symbol id="i-resume" viewBox="0 0 24 24"><path fill="currentColor" d="M4 5v14l10-7zM17 5h2v14h-2z"/></symbol>
+    <symbol id="i-cancel" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="1"/></symbol>
+    <symbol id="i-revise" viewBox="0 0 24 24"><path d="M13 5H4v15h15v-8M9 15l1-4 9-9 3 3-9 9z"/></symbol>
+  </svg>
+  <header>
+    <div class="wrap mast">
+      <h1><img src="/mark.svg" width="36" height="36" alt="">人人导演</h1>
+      <div id="mode" hidden></div>
+    </div>
+  </header>
+  <main class="wrap">
+    <div class="toolbar">
+      <nav aria-label="作品分类">
+        <button id="library" aria-pressed="true"><svg aria-hidden="true"><use href="#i-film"/></svg>我的作品</button>
+        <button id="trash" aria-pressed="false"><svg aria-hidden="true"><use href="#i-trash"/></svg>回收站</button>
+      </nav>
+      <div id="tools"><button id="create" class="primary" disabled><svg aria-hidden="true"><use href="#i-plus"/></svg>创建作品</button></div>
+    </div>
+    <noscript>请启用浏览器的 JavaScript 后刷新页面。</noscript>
+    <div id="warning" role="alert" hidden><span></span><button id="reload">重新加载</button></div>
+    <div id="empty" hidden>
+      <img src="/projector.svg" alt="" width="800" height="344">
+      <h2></h2><p></p><div id="invite"></div>
+    </div>
+    <div id="loading" role="status">正在打开作品库…</div>
+    <section id="grid" aria-label="作品列表"></section>
+    <nav class="pager" aria-label="作品分页">
+      <span id="total"></span>
+      <button id="prev" class="icon" aria-label="上一页" disabled><svg aria-hidden="true"><use href="#i-prev"/></svg></button>
+      <span id="page" aria-live="polite">1 / 1</span>
+      <button id="next" class="icon" aria-label="下一页" disabled><svg aria-hidden="true"><use href="#i-next"/></svg></button>
+    </nav>
+  </main>
+  <dialog aria-labelledby="heading">
+    <div class="sheet">
+      <div class="dialog-head">
+        <h2 id="heading"></h2>
+        <button id="close" aria-label="关闭" title="关闭" class="icon"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
+      </div>
+      <form id="creator" autocomplete="off" hidden>
+        <fieldset>
+          <label for="story">故事</label>
+          <textarea id="story" name="story" rows="6" aria-required="true" aria-describedby="hint"
+            placeholder="例如：打烊前，徒弟在柜台上发现一块陌生的怀表。她刚要上弦，门外有人轻声说「别动」。她的手停在半空。"></textarea>
+          <p id="hint">写清主要情节和故事停在哪里。可以很短，也可以留白。</p>
+          <div class="field"><label for="title">标题 <small>选填</small></label>
+            <input id="title" name="title" placeholder="留空时，根据故事自动取名"></div>
+          <div class="options">
+            <div><label for="style">视觉风格</label>
+              <select id="style" name="style">
+                <option>自动</option><option>悬疑写实电影感</option><option>温情写实</option><option>轻喜剧三维卡通</option>
+              </select>
+            </div>
+            <div><label for="ratio">画面比例</label>
+              <select id="ratio" name="ratio">
+                <option value="9:16">9:16 竖屏</option><option value="16:9">16:9 横屏</option>
+              </select>
+            </div>
+          </div>
+        </fieldset>
+        <p id="disclosure" hidden></p>
+        <section id="estimate" aria-live="polite" hidden></section>
+        <div id="form-error" role="alert" hidden></div>
+        <footer><button type="submit" id="submit" class="primary">预估</button></footer>
+      </form>
+      <div id="panel" hidden></div>
+      <div id="action-error" role="alert" hidden></div>
+    </div>
+  </dialog>
+  <div id="toast" role="status" hidden></div>
+</body>
+</html>
