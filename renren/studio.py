@@ -18,6 +18,10 @@ from .scheduler import Governor
 from .storage import Store, TABLES, digest, encode, event, find, fingerprint, private_file, uid, reviewed
 
 UNKNOWN = '服务可能已接单，暂时不能重试。请先在本机核对接单和费用记录。'
+TEXT_RESUME = '上次文字请求没有回执。点「继续」将只补发一次，原请求也可能收费。'
+TEXT_STOP = '文字请求补发后仍未收到回执，已保留进度。多次请求都可能收费，不会再自动提交。'
+TEXT_LIMIT = '文字任务补发后仍没有可用结果。进度已保留，未再次提交；如需再试，请先明确为此步骤追加一次授权。'
+BACKOFF = (1, 2, 4)
 LIMIT = '已达到尝试上限，请核查失败原因和费用，必要时仅为此步骤增加有限次数。'
 STALLED = '同一问题连续处理后没有改善，请先核查原因，再决定是否追加尝试。'
 STALE = '内容已更改或本次预估已失效，请重新预估。'
@@ -26,7 +30,7 @@ UPLOAD_CHECKS = {'首帧构图、起始状态和揭晓时点',
                  '仅有应用生成的虚构画面，不含真人肖像、第三方素材、用户照片、商标或水印'}
 UPLOAD_REVIEW = '首帧图片上传已报告费用，请先核对这笔上传费用，再继续视频制作。'
 UPLOAD_EXPIRED = '首帧图片链接已过期或剩余时间不足，未自动再次上传。请核对原账单或改用已核验的素材方案。'
-HARD = {'unknown','budget','stalled','lost','upload_billing','upload_recheck','upload_expired'}
+HARD = {'unknown','budget','stalled','lost','upload_billing','upload_recheck','upload_expired','text_limit'}
 FORM = {'story','title','style','ratio'}
 
 
@@ -139,13 +143,25 @@ def actions(w):
 
 def block(db, wid, code, message):
     # UNKNOWN takes precedence over quota and user-facing transient problems.
-    order = {None:0, 'reconfirm':2, 'budget':3, 'stalled':3, 'lost':4, 'unknown':5, 'upload_billing':3, 'upload_recheck':3}
+    order = {None:0, 'reconfirm':2, 'budget':3, 'stalled':3, 'lost':4, 'unknown':5, 'upload_billing':3, 'upload_recheck':3, 'text_limit':4}
     w = find(db, wid)
     if w['deleting'] or w['phase']=='done':
         return
     if order.get(w['block'], 1) <= order.get(code, 1):
         db.execute('UPDATE works SET block=?,message=? WHERE id=?',(code,message,wid))
     event(db, wid, 'blocked', code=code)
+
+
+def text_limit(db,wid,attempt):
+    # A definitive failure of the replacement is not another unknown receipt.
+    # It still must not allow a third ordinary submission.
+    if db.execute("""UPDATE attempts SET state='text_failed' WHERE id=? AND work=?
+                     AND kind='text' AND state='failed' AND version IN
+                     (SELECT version FROM attempts WHERE work=? AND state='unconfirmed')""",
+                  (attempt,wid,wid)).rowcount:
+        block(db,wid,'text_limit',TEXT_LIMIT)
+        return True
+    return False
 
 
 def current(db, draft):
@@ -201,10 +217,7 @@ class Studio:
         with self.store.tx() as db:
             deleting = [r[0] for r in db.execute('SELECT id FROM works WHERE deleting=1')]
             db.execute('UPDATE drafts SET token=NULL')
-            db.execute("""UPDATE attempts SET state='unknown',code='interrupted'
-                          WHERE state='sending'""")
-            for r in db.execute("SELECT DISTINCT work FROM attempts WHERE state='unknown'"):
-                block(db,r[0],'unknown',UNKNOWN)
+            self._recover_submissions(db)
             for r in db.execute("SELECT id,bucket FROM attempts WHERE state='pending'"):
                 self.governor.reserve(*r)
             ids = [r[0] for r in db.execute('SELECT id FROM works WHERE deleting=0')]
@@ -232,6 +245,39 @@ class Studio:
             th = threading.Thread(name=f'work-{i}',target=self._worker, daemon=True)
             self.threads.append(th)
             th.start()
+
+    def _recover_submissions(self,db):
+        # Only the new, guarded text path proves a crash preceded the HTTP send.
+        # Old sending rows (including rows without a count) are still ambiguous.
+        db.execute("""UPDATE attempts SET state='unsent',code='interrupted',counted=0,pending=0
+                      WHERE state='sending' AND kind='text' AND code='connecting'""")
+        db.execute("""UPDATE attempts SET state='unknown',
+                      code=CASE WHEN code='text_sent' THEN code ELSE 'interrupted' END
+                      WHERE state='sending'""")
+        for wid, in list(db.execute("SELECT DISTINCT work FROM attempts WHERE state='unknown'")):
+            w = find(db,wid)
+            unknown = list(db.execute("SELECT * FROM attempts WHERE work=? AND state='unknown'",(wid,)))
+            # Previously stopped cards stay stopped until the user clicks Continue.
+            if len(unknown)==1 and not w['deleting'] and w['phase']!='trial':
+                row = unknown[0]
+                legacy = row['code']=='unknown' and w['block']=='unknown'
+                if legacy or row['code']=='text_sent':
+                    ctx = Context(self,w,self.store.files/wid)
+                    if ctx._can_supplement(db,row):
+                        db.execute("UPDATE attempts SET state='text_retry' WHERE id=?",(row['id'],))
+                        if w['block']=='unknown':
+                            db.execute("UPDATE works SET block='text_resume',message=? WHERE id=?",
+                                       (TEXT_RESUME,wid))
+                        continue
+            repeated = False
+            for row in unknown:
+                if row['code']=='text_sent' and db.execute(
+                    "SELECT 1 FROM attempts WHERE work=? AND version=? AND state='unconfirmed'",
+                    (wid,row['version'])).fetchone():
+                    db.execute("UPDATE attempts SET code='text_exhausted' WHERE id=?",(row['id'],))
+                    repeated = True
+                repeated |= row['code']=='text_exhausted'
+            block(db,wid,'unknown',TEXT_STOP if repeated else UNKNOWN)
 
     def close(self):
         self.stop.set()
@@ -1161,6 +1207,34 @@ class Context:
         self._local_capability(route,required)
         return False
 
+    def _can_supplement(self,db,row):
+        """One ambiguous, counted, plain Sol production request; never a trial or media."""
+        from . import providers
+        manual = row['state']=='text_authorized'
+        if (self.studio.providers is not providers or self.draft or self.trial or
+                not self.confirmed or self.config.get('mode')!='live' or
+                self.studio.config.get('mode')!='live' or row['kind']!='text' or
+                row['work']!=self.work_id or row['route']!='sol' or row['counted']!=1 or
+                (not manual and (row['task'] is not None or row['request'] is not None)) or
+                row['cancel_state'] or row['state'] not in ('unknown','text_retry','text_authorized')):
+            return False
+        wid,key = self.work_id,row['node']
+        v = self._head(db,key)
+        if (not v or v['id']!=row['version'] or v['review'] or v['scope']!='production'
+                or v['work']!=wid or v['node']!=key or v['kind']!='text'
+                or v['confirmed']!=self.confirmed or v['status']!='running' or v['result']
+                or spent(db,wid,key)>=3+extras(db,wid,key)
+                or db.execute("""SELECT 1 FROM attempts WHERE work=? AND node=? AND id!=?
+                    AND (state IN ('unknown','text_retry','text_authorized','pending')
+                      OR (state='unconfirmed' AND ?=0))""",
+                    (wid,key,row['id'],manual)).fetchone()):
+            return False
+        payload = json.loads(v['inputs'])
+        payload.pop('deps',None)
+        return (providers.is_strict_sol(self.config,'text',payload)
+                and v['identity']==digest(['text',self.scope,self._snapshot,payload,json.loads(v['deps']),{}])
+                and self._confirmed_intake(db))
+
     def _execute(self,key,inputs,fn,kind,*,frame=None):
         wid = self.work_id
         studio = self.studio
@@ -1177,17 +1251,29 @@ class Context:
                 self._check(db)
                 require(deps==self._deps(db,deps),'依赖的素材已变更。','dependency')
                 head = self._head(db,key)
+                # Never displace the version (and its exact schema) of an accepted
+                # request or of a single authorized replacement still to be sent.
+                previous = db.execute("""SELECT * FROM attempts WHERE work=? AND node=?
+                         AND state IN ('pending','text_retry','text_authorized')""",(wid,key)).fetchone() if not fn else None
+                if previous:
+                    require(head and head['id']==previous['version'] and not head['review']
+                            and head['identity']==identity and head['scope']==self.scope,
+                            '原请求与当前输入不同，已保留原记录，不会重新提交。','unresolved')
                 cache = db.execute("""SELECT * FROM versions WHERE work=? AND node=? AND identity=?
                    AND result IS NOT NULL ORDER BY created DESC LIMIT 1""",(wid,key,identity)).fetchone()
                 if not cache:
                     cache = db.execute("""SELECT v.* FROM reuse r JOIN versions v ON v.id=r.origin
                                 WHERE r.work=? AND r.node=? AND r.identity=? AND v.status='passed'""",
                                 (wid,key,identity)).fetchone()
-                if cache:
+                if cache and not previous:
                     require(not head or not head['review'] or head['id']!=cache['id'],
                             '素材需要复核或按新方案重新处理。','review_required')
                     put_head(db,wid,key,cache['id'],deps)
-            if cache:
+            if previous and previous['state']=='pending':
+                result = self._poll(previous['id'])
+                self.check()
+                return result
+            if cache and not previous:
                 for path,sha in json.loads(cache['files']).items():
                     require(fingerprint(private_file(self.root,path))==sha,'素材文件已改变，请检查。','changed_file')
                 self.check()
@@ -1222,14 +1308,15 @@ class Context:
             if not fn:
                 use_estimate = self._preflight_request(route,kind,runtime,key=key)
             with studio.governor.slot(bucket,self.check,remote=not fn) as stats:
-                ver = uid()
+                ver = previous['version'] if previous else uid()
                 with self.tx() as db:
                     self._check(db)
                     require(deps==self._deps(db,deps),'上游素材已变更，请重试。','dependency')
-                    db.execute("""INSERT INTO versions(id,work,node,kind,identity,inputs,created,
-                        status,confirmed,deps,scope) VALUES(?,?,?,?,?,?,?,'running',?,?,?)""",
-                        (ver,wid,key,kind,identity,encode(inputs),time.time_ns(),self.confirmed,encode(deps),self.scope))
-                    put_head(db,wid,key,ver,deps)
+                    if not previous:
+                        db.execute("""INSERT INTO versions(id,work,node,kind,identity,inputs,created,
+                            status,confirmed,deps,scope) VALUES(?,?,?,?,?,?,?,'running',?,?,?)""",
+                            (ver,wid,key,kind,identity,encode(inputs),time.time_ns(),self.confirmed,encode(deps),self.scope))
+                        put_head(db,wid,key,ver,deps)
                     event(db,wid,'admit',node=key,version=ver,resource=kind,stats=stats)
                 if fn:
                     self.check()
@@ -1243,7 +1330,7 @@ class Context:
             if not fn and isinstance(result,Pending):
                 if self.scoped_trial:
                     return result  # Drop the private staged link before waiting for remote output.
-                result = self._poll(result.attempt)
+                result = self._poll(result.attempt,inline=result.inline)
             self.check()
             return result
 
@@ -1264,11 +1351,37 @@ class Context:
         group = 'text' if kind=='vision' else kind
         return route, digest([service,account,group])[:32]
 
-    def _submit(self,key,ver,kind,payload,route,bucket,*,frame=None,upload_key=None,use_estimate=False):
+    def _submit(self,key,ver,kind,payload,route,bucket,**options):
+        from . import providers
+        live = (self.config.get('mode')=='live' and self.studio.providers is providers and not self.trial)
+        background = (live and not self.draft and kind=='text' and not payload.get('images')
+                      and route in ('sol','astra'))
+        delays = iter(BACKOFF)
+        while True:
+            try:
+                return self._submit_once(key,ver,kind,payload,route,bucket,
+                                         background=background,**options)
+            except Problem as exc:
+                if not live or not getattr(exc,'safe_retry',False):
+                    raise
+                if exc.code=='text_retry':
+                    # A replacement has its own bounded connection attempts.
+                    delay = BACKOFF[0]
+                    delays = iter(BACKOFF)
+                else:
+                    delay = next(delays,None)
+                    if delay is None:
+                        raise
+                if self.studio.stop.wait(delay):
+                    raise Problem('interrupted','服务正在停止。')
+                self.check()
+
+    def _submit_once(self,key,ver,kind,payload,route,bucket,*,frame=None,upload_key=None,
+                     use_estimate=False,background=False):
         wid,studio = self.work_id,self.studio
         attempt = uid()
-        # Store the intent in FULL synchronous storage before crossing the
-        # transport boundary. A crash right here is ambiguous, never a free retry.
+        # Only guarded background text distinguishes connecting from sending
+        # durably. For other paths a crash right here remains ambiguous.
         with self.tx() as db:
             self._check(db)
             hold = db.execute('SELECT not_before FROM image_upload_holds WHERE work=? AND node=?',
@@ -1278,14 +1391,19 @@ class Context:
             if db.execute("""SELECT 1 FROM attempts WHERE work=? AND node=?
                            AND state IN ('unknown','pending','sending')""",(wid,key)).fetchone():
                 raise Problem('unresolved','此步骤仍有未核对的请求，请先核对。')
+            prior = db.execute("SELECT * FROM attempts WHERE work=? AND node=? AND state IN ('text_retry','text_authorized')",
+                               (wid,key)).fetchone()
+            if prior:
+                require(background and prior['version']==ver and self._can_supplement(db,prior),
+                        '不能确认这是同一份文字任务，已停止补发。','unresolved')
             maximum = (1 if self.trial else (1 if kind==UPLOAD else 3) + extras(db,wid,key))
             exhausted = spent(db,wid,key) >= maximum
             if exhausted:
                 block(db,wid,'upload_recheck' if kind==UPLOAD else 'budget',LIMIT)
             else:
-                db.execute("""INSERT INTO attempts(id,work,node,version,kind,route,bucket,stamp,state)
-                   VALUES(?,?,?,?,?,?,?,?,'sending')""",
-                   (attempt,wid,key,ver,kind,route,bucket,time.time_ns()))
+                db.execute("""INSERT INTO attempts(id,work,node,version,kind,route,bucket,stamp,state,code)
+                   VALUES(?,?,?,?,?,?,?,?,'sending',?)""",
+                   (attempt,wid,key,ver,kind,route,bucket,time.time_ns(),'connecting' if background else None))
         if exhausted:
             raise Problem('upload_recheck' if kind==UPLOAD else 'budget',LIMIT)
         started = False
@@ -1293,13 +1411,27 @@ class Context:
         def before_send(*, handshake=False):
             nonlocal started
             with studio.sends[hash(wid)%len(studio.sends)]:
-                with self.tx(False) as db:
+                with self.tx(background) as db:
                     self._check(db)
                     v = self._head(db,key)
                     require(not started and v and v['id']==ver and not v['review'],
                             '当前请求已经停止。','interrupted')
                     if use_estimate and not self.draft:
                         require(self._confirmed_intake(db),'预估记录已变化，未发送。','provider_capability')
+                    if background and not handshake:
+                        # Claim in the same durable transaction that marks the
+                        # HTTP boundary, not on TCP/TLS setup. Keep both charges.
+                        if prior:
+                            manual = prior['state']=='text_authorized'
+                            old = 'failed' if manual and prior['code']!='text_exhausted' else 'unconfirmed'
+                            require(db.execute("""UPDATE attempts SET state=?
+                                    WHERE id=? AND state=? AND version=?""",
+                                    (old,prior['id'],prior['state'],ver)).rowcount,UNKNOWN,'interrupted')
+                            event(db,wid,'text_supplement',original=prior['id'],replacement=attempt,
+                                  node=key,manual=manual,possible_duplicate_charge=True)
+                        require(db.execute("""UPDATE attempts SET code='text_sent' WHERE id=?
+                                AND state='sending' AND code='connecting'""",(attempt,)).rowcount,
+                                UNKNOWN,'interrupted')
                     if frame:
                         self._apimart_config()
                         require(frame==self._frame_proof(db,frame['node'],frame['version'],
@@ -1315,7 +1447,8 @@ class Context:
             send = (studio.providers.submit_estimate if use_estimate
                     else studio.providers.submit)
             if 'before_send' in inspect.signature(send).parameters:
-                response = send(self.config,kind,payload,self.root,before_send=before_send)
+                kwargs = {'background_id':attempt} if background else {}
+                response = send(self.config,kind,payload,self.root,before_send=before_send,**kwargs)
             else:
                 with before_send():
                     pass  # For injected synchronous test providers only
@@ -1326,11 +1459,11 @@ class Context:
                 require(isinstance(task,str) and task.strip(),UNKNOWN,'unknown')
                 with studio.cv:
                     with self.tx() as db:
-                        require(db.execute("""UPDATE attempts SET task=?,request=?,state='pending'
+                        require(db.execute("""UPDATE attempts SET task=?,request=?,state='pending',code=NULL
                               WHERE id=? AND state='sending'""",(task,response.get('request_id'),attempt)).rowcount,
                               '作品已清理。','interrupted')
                     studio.governor.reserve(attempt,bucket)
-                return Pending(attempt)
+                return Pending(attempt,response.get('inline') if background else None)
             result = self._complete(attempt,response,bucket,kind,bindings=payload.get('images_sha256'))
             if kind==UPLOAD and result['charged']:
                 raise Problem('upload_billing',UPLOAD_REVIEW)
@@ -1354,14 +1487,27 @@ class Context:
                         if diagnostic:
                             event(db,wid,'ark_submit_diagnostic',attempt=attempt,diagnostic=diagnostic)
                     if state=='unknown':
-                        block(db,wid,'unknown',UNKNOWN)
+                        row = db.execute("SELECT * FROM attempts WHERE id=?",(attempt,)).fetchone()
+                        if (started and background and getattr(error,'transient',False)
+                                and self._can_supplement(db,row)):
+                            db.execute("UPDATE attempts SET state='text_retry' WHERE id=?",(attempt,))
+                            error = Problem('text_retry',TEXT_RESUME)
+                            error.safe_retry = True
+                        else:
+                            if background:
+                                db.execute("UPDATE attempts SET code=? WHERE id=?",
+                                           ('text_exhausted' if prior else 'text_hold',attempt))
+                            error = Problem('unknown',TEXT_STOP if prior else UNKNOWN,error.status)
+                            block(db,wid,'unknown',error.message)
+                    elif state=='unsent' and code=='provider_connection' and getattr(error,'transient',False):
+                        error.safe_retry = True
                     elif state=='failed' and kind==UPLOAD:
                         if error.status==429:
                             delay = getattr(error,'retry_after_seconds',60)
                             db.execute('INSERT OR REPLACE INTO image_upload_holds VALUES (?,?,?)',
                                        (wid,key,int(time.time())+max(60,int(delay))))
                         block(db,wid,'upload_recheck',error.message)
-                    elif state=='failed' and spent(db,wid,key)>=3+extras(db,wid,key):
+                    elif state=='failed' and not text_limit(db,wid,attempt) and spent(db,wid,key)>=3+extras(db,wid,key):
                         block(db,wid,'budget',LIMIT)
             studio.governor.feedback(bucket,'429' if error.status==429 else code)
             raise error from None
@@ -1413,8 +1559,26 @@ class Context:
         self.studio.governor.release(attempt)
         return result
 
-    def _poll(self,attempt):
+    def _poll_text(self,row,inline):
+        from . import providers
+        route = row['route']
+        with self.tx(False) as db:
+            v = db.execute("""SELECT * FROM versions WHERE work=? AND node=? AND id=?
+                      AND kind='text' AND status='running' AND scope='production'""",
+                      (self.work_id,row['node'],row['version'])).fetchone()
+        require(v,'未找到原文字请求，已保留任务编号。','query_unavailable')
+        payload = json.loads(v['inputs'])
+        payload.pop('deps',None)
+        require(v['identity']==digest(['text','production',self._snapshot,payload,json.loads(v['deps']),{}])
+                and providers.capability_fingerprint(self.config,route)==
+                    providers.capability_fingerprint(self.studio.config,route),
+                '请恢复原文字服务配置后继续，已保留任务编号。','query_unavailable')
+        return providers.poll_text(self.config,route,row['task'],payload,inline=inline)
+
+    def _poll(self,attempt,*,inline=None):
+        from . import providers
         studio = self.studio
+        delays = iter(BACKOFF)
         while not studio.stop.is_set():
             with self.tx(False) as db:
                 row = db.execute("SELECT * FROM attempts WHERE id=? AND work=? AND state='pending'",
@@ -1434,20 +1598,35 @@ class Context:
                     studio.governor.release(attempt)
                     raise Problem('interrupted','已取消本次生成。')
             try:
-                result = studio.providers.poll(self.config,kind,task,self.root)
+                if kind=='text' and studio.providers is providers:
+                    result = self._poll_text(row,inline)
+                    inline = None
+                else:
+                    result = studio.providers.poll(self.config,kind,task,self.root)
                 if result.get('status')=='done':
                     return self._complete(attempt,result,bucket,kind)
                 require(result.get('status')=='pending' and result.get('task_id',task)==task,
                         '暂时无法核实原任务，请稍后继续。','query_unavailable')
+                delays = iter(BACKOFF)
             except Exception as exc:
                 error = exc if isinstance(exc,Problem) else Problem('query_unavailable','查询暂时不可用，已保留原任务编号。')
                 if error.code=='interrupted':
                     raise
-                terminal = error.code=='provider_failed'
+                if (not self.trial and getattr(error,'transient',False)
+                        and error.code in ('query_unavailable','response_lost')):
+                    delay = next(delays,None)
+                    if delay is not None:
+                        studio.stop.wait(delay)
+                        continue
+                lost = error.code=='response_lost' and kind=='text'
+                terminal = lost or error.code in ('provider_failed','provider_refused','provider_output')
                 with self.tx() as db:
                     db.execute("UPDATE attempts SET state=?,code=? WHERE id=? AND state='pending'",
-                               ('failed' if terminal else 'pending',error.code,attempt))
-                    if terminal and spent(db,self.work_id,row['node'])>=3+extras(db,self.work_id,row['node']):
+                               ('accepted_lost' if lost else 'failed' if terminal else 'pending',error.code,attempt))
+                    if lost:
+                        block(db,self.work_id,'lost',error.message)
+                    elif (terminal and not text_limit(db,self.work_id,attempt)
+                            and spent(db,self.work_id,row['node'])>=3+extras(db,self.work_id,row['node'])):
                         block(db,self.work_id,'budget',LIMIT)
                 if terminal:
                     studio.governor.release(attempt)
@@ -1458,5 +1637,6 @@ class Context:
 
 
 class Pending:
-    def __init__(self,attempt):
+    def __init__(self,attempt,inline=None):
         self.attempt = attempt
+        self.inline = inline

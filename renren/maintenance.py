@@ -14,7 +14,7 @@ import time
 
 from .errors import Problem
 from .storage import Store, event, find, uid, encode, fingerprint, private_file, digest, reviewed
-from .studio import Context, Pending, Studio, HARD, LIMIT, STALLED, UNKNOWN, UPLOAD, UPLOAD_REVIEW, block, extras, require, spent
+from .studio import Context, Pending, Studio, HARD, LIMIT, STALLED, TEXT_LIMIT, UNKNOWN, UPLOAD, UPLOAD_REVIEW, block, extras, require, spent
 
 
 def _reevaluate(db, w):
@@ -36,6 +36,8 @@ def _reevaluate(db, w):
                     WHERE a.work=? AND a.state='done' AND a.pending=1
                     AND json_extract(i.result,'$.charged')=1""",(wid,)).fetchone():
         code,message = 'upload_billing',UPLOAD_REVIEW
+    if db.execute("SELECT 1 FROM attempts WHERE work=? AND state='text_failed'",(wid,)).fetchone():
+        code, message = 'text_limit', TEXT_LIMIT
     if db.execute("SELECT 1 FROM attempts WHERE work=? AND state='accepted_lost'",(wid,)).fetchone():
         code, message = 'lost', '原请求已受理但结果无法取回。如需重新制作，请核对费用并为该步骤明确追加次数。'
     if db.execute("SELECT 1 FROM attempts WHERE work=? AND state='unknown'",(wid,)).fetchone():
@@ -49,6 +51,10 @@ def _report(db,wid):
     find(db,wid)
     costs, nodes, records, usage = {}, {}, [], {}
     diagnostics = {}
+    duplicate_risk = set()
+    for entry in db.execute("SELECT data FROM events WHERE work=? AND kind='text_supplement'",(wid,)):
+        pair = json.loads(entry[0])
+        duplicate_risk.update((pair['original'],pair['replacement']))
     for item in db.execute("SELECT data FROM events WHERE work=? AND kind='ark_submit_diagnostic' ORDER BY seq",(wid,)):
         from .providers import safe_ark_submit_diagnostic
         record = json.loads(item[0])
@@ -60,6 +66,8 @@ def _report(db,wid):
                    usage,estimated,currency,pending,verified,verify_currency,cancel_state
                    FROM attempts WHERE work=? ORDER BY stamp""",(wid,)):
         record = dict(r)
+        if r['id'] in duplicate_risk:
+            record['possible_duplicate_charge'] = True
         record['usage'] = json.loads(r['usage']) if r['usage'] else None
         if r['kind']=='video' and r['route']=='ark' and r['id'] in diagnostics:
             record['diagnostic'] = diagnostics[r['id']]
@@ -81,10 +89,41 @@ def _report(db,wid):
                 totals[currency] = str(Decimal(totals.get(currency,'0')) + Decimal(r['verified']))
     grants = [dict(r) for r in db.execute('SELECT node,extra,reason,stamp FROM grants WHERE work=?',(wid,))]
     decisions = [json.loads(r[0]) for r in db.execute(
-        "SELECT data FROM events WHERE work=? AND kind IN ('resolve','verify') ORDER BY seq",(wid,))]
+        "SELECT data FROM events WHERE work=? AND kind IN ('resolve','verify','text_authorization') ORDER BY seq",(wid,))]
     return {'work':wid,'attempts':sum(x['attempts'] for x in nodes.values()),
             'pending':sum(x['pending'] for x in nodes.values()),'verified':costs,'nodes':nodes,
             'records':records,'usage':usage,'grants':grants,'decisions':decisions}
+
+
+def _authorize_text(db,w,args):
+    """Authorize exactly one send of the original version; never waive a charge."""
+    require(args.count==1 and w['block'] in ('text_limit','unknown') and w['intent'] in ('RUN','PAUSE')
+            and not w['deleting'] and not w['trash'] and w['phase'] not in ('trial','done'),
+            '仅能对已补发仍未成功的文字步骤明确授权再发一次。')
+    rows = list(db.execute("""SELECT a.* FROM attempts a
+        JOIN versions v ON v.work=a.work AND v.id=a.version AND v.node=a.node
+        JOIN heads h ON h.work=a.work AND h.node=a.node AND h.version=v.id AND h.review=0
+        WHERE a.work=? AND a.node=? AND a.route='sol' AND a.kind='text' AND a.counted=1
+        AND a.cancel_state IS NULL AND v.confirmed=? AND v.scope='production' AND v.status='running'
+        AND v.result IS NULL AND (a.state='text_failed' OR (a.state='unknown' AND a.code='text_exhausted'
+        AND a.task IS NULL AND a.request IS NULL))
+        AND EXISTS (SELECT 1 FROM attempts old WHERE old.work=a.work AND old.node=a.node
+                    AND old.version=a.version AND old.state='unconfirmed')
+        AND NOT EXISTS (SELECT 1 FROM attempts other WHERE other.work=a.work AND other.id!=a.id
+                    AND other.state IN ('unknown','sending','pending','text_authorized','text_retry'))""",
+        (args.work,args.node,w['confirmed'])))
+    require(len(rows)==1,'未找到唯一、可授权的原文字步骤，不会新增调用。')
+    row = rows[0]
+    # Spend remaining normal allowance before adding any new budget.
+    if spent(db,args.work,args.node)>=3+extras(db,args.work,args.node):
+        db.execute('INSERT INTO grants VALUES(?,?,?,?,?,?)',
+                   (uid(),args.work,args.node,1,args.reason,time.time_ns()))
+    db.execute("UPDATE attempts SET state='text_authorized' WHERE id=?",(row['id'],))
+    db.execute("UPDATE works SET intent='PAUSE' WHERE id=?",(args.work,))
+    event(db,args.work,'text_authorization',node=args.node,version=row['version'],attempt=row['id'],
+          previous=row['state'],reason=args.reason,possible_duplicate_charge=True,limit=1)
+    _reevaluate(db,w)
+    return dict(work=args.work,node=args.node,authorized=1,resume_required=True)
 
 
 def operate(db,args):
@@ -96,6 +135,8 @@ def operate(db,args):
     require(args.reason.strip(),'请记录核查依据，不要写入密钥。')
     if args.command=='grant':
         w = find(db,args.work)
+        if getattr(args,'accept_duplicate_charge',False):
+            return _authorize_text(db,w,args)
         require(not w['deleting'] and not w['trash'] and w['phase']!='trial' and w['block'] in ('budget','stalled','lost','upload_recheck','upload_expired'),
                 '请先核查达到尝试或无改善上限的作品。')
         require(1<=args.count<=10,'一次仅可为一个步骤追加 1 至 10 次。')
@@ -123,7 +164,11 @@ def operate(db,args):
     w = find(db,row['work'])
     require(not w['deleting'],'正在彻底删除。')
     if args.command=='resolve':
-        require(row['state']=='unknown','仅处理尚未查明的受理记录。')
+        require(row['state'] in ('unknown','text_retry'),'仅处理尚未查明的受理记录。')
+        if row['state']=='text_retry' and w['block'] not in HARD:
+            db.execute("UPDATE works SET block='unknown',intent=CASE WHEN intent='RUN' THEN 'PAUSE' ELSE intent END WHERE id=?",
+                       (w['id'],))
+            w = find(db,w['id'])
         if args.task_id is not None:
             require(row['kind']=='video' and re.fullmatch(r'[A-Za-z0-9_.:-]{1,256}',args.task_id),
                     '仅可为可查询的视频任务补录已核实的任务编号。')
@@ -458,6 +503,8 @@ def main(argv=None):
     grant.add_argument('work')
     grant.add_argument('--node',required=True)
     grant.add_argument('--count',type=int,required=True)
+    grant.add_argument('--accept-duplicate-charge',action='store_true',
+                       help='只对已补发仍失败的原 Sol 文字步骤，明确接受潜在重复费用并授权再发一次')
     for cmd in [grant,resolve,verify]:
         cmd.add_argument('--reason',required=True)
     args = parser.parse_args(argv)

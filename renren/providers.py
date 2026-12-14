@@ -1,6 +1,6 @@
 """Real provider adapters behind Studio's durable call boundary.
 
-No API retries, custom service endpoints, or mock-to-live fallback. Public
+Single-attempt adapters; only Studio may authorize another attempt. Public
 entry points take JSON-compatible data and a private work root.
 """
 import hashlib
@@ -515,18 +515,25 @@ def _request(method, url, hosts, headers=None, body=None, *, mode, before_send=N
                                                    maximum=maximum, before_send=before_send, **proxy)
     except io.ConnectError as exc:
         if mode == "submit":
-            message = ("未能通过已配置的本地代理建立供应商 HTTPS 连接，请求未发送，也未自动重试。"
-                       if http_proxy is not None else "未能建立 HTTPS 连接，请求未发送，也未自动重试。")
-            raise Problem("provider_connection", message, 503) from exc
-        raise Problem("query_unavailable", "暂时无法连接供应商，已保留原任务编号。", 503) from exc
+            message = ("未能通过已配置的本地代理建立供应商 HTTPS 连接，请求未发送。"
+                       if http_proxy is not None else "未能建立 HTTPS 连接，请求未发送。")
+            error = Problem("provider_connection", message, 503)
+        else:
+            error = Problem("query_unavailable", "暂时无法连接供应商，已保留原任务编号。", 503)
+        error.transient = io.transient_connection(exc)
+        raise error from exc
     except io.TransportError as exc:
         if mode == "submit":
-            raise Problem("unknown", "未取得可靠的供应商回执，无法确认是否受理，未自动重试。", 502) from exc
-        raise Problem("query_unavailable", "供应商状态或文件暂时无法取得，已保留任务编号。", 503) from exc
+            error = Problem("unknown", "未取得可靠的供应商回执，无法确认是否受理。", 502)
+        else:
+            error = Problem("query_unavailable", "供应商状态或文件暂时无法取得，已保留任务编号。", 503)
+        error.transient = True
+        raise error from exc
     ark_submit = mode == "submit" and method == "POST" and url == _ENDPOINT_ARK + _ARK_TASK
 
     def rejection(code, message, outward_status):
         error = Problem(code, message, outward_status)
+        error.transient = status in (408, 425, 500, 502, 503, 504)
         if ark_submit:
             error.diagnostic = _ark_submit_diagnostic(status, metadata, data, headers, body)
         return error
@@ -554,6 +561,11 @@ def _request(method, url, hosts, headers=None, body=None, *, mode, before_send=N
         raise rejection("provider_rate_limited", "供应商限流或配额不足。", 429)
     if status == 402:
         raise rejection("provider_quota", "供应商额度或账户余额不足。", 402)
+    if (method=="GET" and mode=="query" and url.startswith(_ENDPOINT_OPENAI+"/v1/responses/")
+            and status in (404,410)):
+        error = rejection("response_lost", "原文字任务的结果已无法取回，未重新提交。请明确授权后再试。", 409)
+        error.transient = status==404
+        raise error
     if mode == "submit" and (status >= 500 or status in (408, 425) or 300 <= status < 400):
         raise rejection("unknown", "供应商未给出明确的提交结果，未自动重试。", 502)
     if not 200 <= status < 300:
@@ -591,7 +603,7 @@ def _image_input(root, path, payload):
     return data
 
 
-def _submit_text(settings, payload, root, before_send, *, trial=False):
+def _submit_text(settings, payload, root, before_send, *, trial=False, background_id=None):
     raw_input = payload["input"]
     if not isinstance(raw_input, str):
         raw_input = io.encode_json(raw_input).decode("utf-8")
@@ -614,13 +626,68 @@ def _submit_text(settings, payload, root, before_send, *, trial=False):
     }
     if trial:
         body["max_output_tokens"] = 1200
+    if background_id:
+        if not isinstance(background_id,str) or not re.fullmatch("[0-9a-f]{32}",background_id):
+            _invalid("文字请求缺少有效的本地流水号。")
+        body["background"] = True
     if "schema" in payload:
         body["text"]["format"] = {"type": "json_schema", "name": "renren_result", "strict": True,
                                   "schema": payload["schema"]}
+    headers = _bearer(_credential(settings))
+    if background_id:
+        # Support correlation only. This is not a lookup key or an idempotency guarantee.
+        headers["X-Client-Request-Id"] = background_id
     meta, raw = _request("POST", _ENDPOINT_OPENAI + "/v1/responses", _HOST_OPENAI,
-                         _bearer(_credential(settings)), io.encode_json(body), mode="submit",
+                         headers, io.encode_json(body), mode="submit",
                          before_send=before_send, http_proxy=settings.get("http_proxy"))
     response = _object(raw, "submit")
+    task = response.get("id")
+    valid = isinstance(task, str) and io.OPENAI_RESPONSE_ID.fullmatch(task)
+    if background_id:
+        terminal = response.get("status") in ("completed", "incomplete", "failed", "cancelled")
+        if valid:
+            # Persist the lookup ID before parsing even an inline terminal result.
+            # Inline data is transient only: a restart can use the same GET.
+            receipt = {"status":"pending", "task_id":task}
+            request = _identity(meta)
+            if isinstance(request,str) and _ID.fullmatch(request):
+                receipt["request_id"] = request
+            if terminal:
+                receipt["inline"] = response
+            return receipt
+        if not terminal:
+            error = Problem("unknown", "文字服务未返回可查询的任务编号。", 502)
+            error.transient = not task and response.get("status") in ("queued", "in_progress")
+            raise error
+    return _text_result(response, payload, meta)
+
+
+def poll_text(config, route, task, payload, *, inline=None):
+    """Retrieve only the saved response. A request/trace ID is never a task ID."""
+    if (config.get("mode") != "live" or route not in ("sol", "astra")
+            or profile(config, "text", payload) != route or payload.get("images")
+            or not isinstance(task, str) or not io.OPENAI_RESPONSE_ID.fullmatch(task)):
+        _invalid("原文字任务的编号或配置无效。")
+    settings = config.get("providers", {}).get(route)
+    _check_route_config(route, settings)
+    if inline is None:
+        meta, raw = _request("GET", _ENDPOINT_OPENAI + "/v1/responses/" + task, _HOST_OPENAI,
+                             _bearer(_credential(settings)), mode="query",
+                             http_proxy=settings.get("http_proxy"))
+        response = _object(raw, "query")
+    else:
+        meta, response = {}, inline
+    if response.get("id") != task:
+        raise Problem("query_unavailable", "文字结果与原编号不符，已保留原任务。", 503)
+    status = response.get("status")
+    if status in ("queued", "in_progress"):
+        return {"status":"pending", "task_id":task}
+    if status not in ("completed", "incomplete", "failed", "cancelled"):
+        raise Problem("query_unavailable", "暂时无法核实文字任务状态，已保留原编号。", 503)
+    return _text_result(response, payload, meta)
+
+
+def _text_result(response, payload, meta):
     s = response.get("status")
     if s not in ("completed", "incomplete", "failed", "cancelled"):
         raise Problem("unknown", "OpenAI 未返回可确认的图文处理状态。", 502)
@@ -881,11 +948,12 @@ def _start_video(config, route, settings, payload, root, before_send):
     return out
 
 
-def submit(config, kind, payload, root, *, before_send=None):
+def submit(config, kind, payload, root, *, before_send=None, background_id=None):
     if kind == "video" and isinstance(payload,dict) and "temporary_first_frame" in payload:
         _blocked("临时首帧须先取得已记录的私有上传回执，未提交视频。")
     preflight(config, kind, payload)
-    return _submit_authorized(config, kind, payload, root, before_send, trial=False)
+    return _submit_authorized(config, kind, payload, root, before_send, trial=False,
+                              background_id=background_id)
 
 
 def is_strict_sol(config, kind, payload):
@@ -903,16 +971,18 @@ def preflight_estimate(config, kind, payload):
     _preflight(config, kind, payload, trial=True)
 
 
-def submit_estimate(config, kind, payload, root, *, before_send=None):
+def submit_estimate(config, kind, payload, root, *, before_send=None, background_id=None):
     preflight_estimate(config, kind, payload)
-    return _submit_authorized(config, kind, payload, root, before_send, trial=False)
+    return _submit_authorized(config, kind, payload, root, before_send, trial=False,
+                              background_id=background_id)
 
 
-def _submit_authorized(config, kind, payload, root, before_send, *, trial):
+def _submit_authorized(config, kind, payload, root, before_send, *, trial, background_id=None):
     name = profile(config, kind, payload)
     settings = config["providers"][name]
     if kind in ("text", "vision"):
-        return _submit_text(settings, payload, root, before_send, trial=trial)
+        return _submit_text(settings, payload, root, before_send, trial=trial,
+                            background_id=background_id if kind=="text" and not payload.get("images") and not trial else None)
     if kind == "image":
         return _submit_image(settings, payload, root, before_send)
     if kind == _UPLOAD_KIND:

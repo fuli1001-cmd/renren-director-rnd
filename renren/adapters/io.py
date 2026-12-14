@@ -30,6 +30,15 @@ class ConnectError(TransportError):
     """The request never crossed the application-send boundary."""
 
 
+def transient_connection(exc):
+    """Never retry a blocked destination, invalid URL or untrusted certificate."""
+    while exc is not None:
+        if isinstance(exc, (ValueError, TypeError, ssl.SSLCertVerificationError)):
+            return False
+        exc = exc.__cause__
+    return True
+
+
 def secure_target(url, hosts):
     """Validate and resolve once; connect to the exact checked public address."""
     try:
@@ -89,6 +98,7 @@ class _PinnedHTTPS(http.client.HTTPSConnection):
 
 
 _OPENAI_HOST = "api.openai.com"
+OPENAI_RESPONSE_ID = re.compile(r"resp_[A-Za-z0-9_-]{1,195}\Z")
 _OPENAI_PROXY_TARGETS = {
     "https://api.openai.com/v1/responses",
     "https://api.openai.com/v1/images/generations",
@@ -129,6 +139,10 @@ def _proxy_destination(method, url, hosts, headers, body):
             or "#" in url or parts.username is not None or parts.password is not None):
         raise ValueError("invalid local proxy authority")
     if method == "POST" and url in _OPENAI_PROXY_TARGETS:
+        return parts
+    if (method == "GET" and body is None and host == _OPENAI_HOST and "?" not in url
+            and parts.path.startswith("/v1/responses/")
+            and OPENAI_RESPONSE_ID.fullmatch(parts.path.removeprefix("/v1/responses/"))):
         return parts
     if host == ARK_TASK_HOST and "?" not in url:
         if ((method == "POST" and parts.path == ARK_TASK_PATH) or
@@ -231,13 +245,20 @@ class HttpTransport:
                     raise TransportError("request transmission failed") from exc
             try:
                 with conn.getresponse() as response:
-                    declared = response.headers.get("Content-Length")
-                    if declared and int(declared) > maximum:
-                        raise TransportError("response too large")
-                    data = response.read(maximum + 1)
-                    # Bounded reads don't detect truncated Content-Length automatically.
-                    if len(data) > maximum or (declared and len(data) != int(declared)):
-                        raise TransportError("invalid response length")
+                    try:
+                        declared = response.headers.get("Content-Length")
+                        if declared and int(declared) > maximum:
+                            raise TransportError("response too large")
+                        data = response.read(maximum + 1)
+                        # Bounded reads don't detect truncated Content-Length automatically.
+                        if len(data) > maximum or (declared and len(data) != int(declared)):
+                            raise TransportError("invalid response length")
+                    except (TransportError, OSError, ValueError, http.client.HTTPException):
+                        # Losing an error body must not turn a known HTTP rejection
+                        # (auth, quota, refusal) into an ambiguous paid submission.
+                        if not 300 <= response.status < 500:
+                            raise
+                        data = b""
                     return response.status, dict(response.headers), data
             except (OSError, ValueError, http.client.HTTPException) as exc:
                 raise TransportError("response unavailable") from exc
