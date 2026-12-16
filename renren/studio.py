@@ -759,7 +759,12 @@ def limit(db,wid,key):
     base = 1 if key.startswith('apimart-upload:') else 3
     if key in BOARD_TEXT:
         policy = planning_decision(db,wid)
-        base = min(BOARD_FUSE,max(base,policy.get(key,0)))
+        # Once a board passes, its paid revisions remain spent. They must neither
+        # buy later timing edits nor consume a future explicit one-off grant.
+        paid = db.execute("""SELECT evidence FROM inspections WHERE work=? AND node='screenplay'
+                           AND passed=1 ORDER BY stamp DESC LIMIT 1""",(wid,)).fetchone()
+        used = json.loads(paid[0]).get('automatic_used',{}).get(key,0) if paid else 0
+        base = min(BOARD_FUSE,max(base,used,policy.get(key,0)))
     return base+extras(db,wid,key)
 
 
@@ -1133,6 +1138,9 @@ class Context:
             if saved:
                 require(bool(saved[0])==passed,'同一版本存在相互冲突的检查结果。','quality_conflict')
                 return
+            if passed and key=='screenplay' and evidence['issue']=='ok':
+                evidence = dict(evidence,automatic_used={
+                    node:max(0,spent(db,wid,node)-extras(db,wid,node)) for node in BOARD_TEXT})
             db.execute('INSERT INTO inspections VALUES (?,?,?,?,?,?,?)',
                        (wid,key,version,issue,int(passed),encode(evidence),time.time_ns()))
             status = 'passed' if passed and row['status']!='failed' else 'failed'
@@ -1638,7 +1646,7 @@ class Context:
                         '不能确认这是同一份文字任务，已停止补发。','unresolved')
             maximum = (1 if self.trial else 1+extras(db,wid,key) if kind==UPLOAD
                        else limit(db,wid,key))
-            if key in BOARD_TEXT and maximum>3+extras(db,wid,key):
+            if key in BOARD_TEXT and planning_decision(db,wid).get(key,0)>3:
                 self._targeted_revision(db,key,ver)
             message = BOARD_LIMIT if key in BOARD_TEXT and maximum>=BOARD_FUSE else LIMIT
             exhausted = spent(db,wid,key) >= maximum

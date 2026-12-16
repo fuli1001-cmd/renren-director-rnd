@@ -245,3 +245,24 @@ class Planning(unittest.TestCase):
         self.studio.config["providers"]["sol"]["account_label"]="different"
         self.restart()
         self.blocked("budget")
+
+    def test_earned_repair_is_history_not_free_timing_retries(self):
+        with endpoint([response(corrections(n)) for n in (3,2,1,0)]+[confirmed.respond]):
+            self.prepare()
+        self.assertEqual(len(self.records()),4)
+        for round_number in (1,2):
+            ctx,_ = self.context()
+            mark(ctx,"screenplay",issue="timing",reason="预演仍需调整镜头",
+                 interval=[round_number*100,round_number*100+100])
+            with endpoint([]) as sent,self.assertRaises(Problem) as blocked:
+                self.prepare()
+            self.assertEqual((blocked.exception.code,len(sent)),("budget",0))
+            self.blocked("budget")
+            if round_number==1:
+                self.grant()
+                revised = synthetic()
+                revised["shots"][0]["description"] += "，缓慢落在水里"
+                with endpoint([response(revised),confirmed.respond]) as authorized:
+                    self.prepare()
+                self.assertEqual(len(authorized),2)
+                self.assertEqual(len(self.records()),5)
