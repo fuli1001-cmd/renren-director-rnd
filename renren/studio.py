@@ -32,6 +32,12 @@ UPLOAD_REVIEW = '首帧图片上传已报告费用，请先核对这笔上传费
 UPLOAD_EXPIRED = '首帧图片链接已过期或剩余时间不足，未自动再次上传。请核对原账单或改用已核验的素材方案。'
 HARD = {'unknown','budget','stalled','lost','upload_billing','upload_recheck','upload_expired','text_limit'}
 FORM = {'story','title','style','ratio'}
+BOARD_TEXT = ('screenplay','board:review')
+BOARD_FUSE = 8
+PLANNING = digest(['planning','screenplay',None])
+BOARD_STALLED = '分镜修订没有减少问题，已暂停，未继续付费重试。请先查看分镜检查记录。'
+BOARD_LIMIT = '分镜制作已触发费用保护，进度已保留。请核对费用后再决定是否追加。'
+BOARD_MISMATCH = '现有分镜与已确认的故事或原请求不符，已保留记录，未重新提交。'
 
 
 def require(condition, message=STALE, code='stale', status=409):
@@ -218,6 +224,16 @@ class Studio:
             deleting = [r[0] for r in db.execute('SELECT id FROM works WHERE deleting=1')]
             db.execute('UPDATE drafts SET token=NULL')
             self._recover_submissions(db)
+            # No automatic call or entitlement: offer a local recheck on Continue.
+            for w in list(db.execute("""SELECT * FROM works WHERE block='budget' AND
+                    intent IN ('RUN','PAUSE') AND trash=0 AND deleting=0 AND phase='making:核对分镜'""")):
+                try:
+                    eligible = Context(self,w,self.store.files/w['id'])._legacy_screenplay(db,w)
+                except (ValueError,TypeError,KeyError,AttributeError,Problem):
+                    eligible = False
+                if eligible:
+                    db.execute("""UPDATE works SET block='screenplay_recheck',message=? WHERE id=?""",
+                               ('已保留上次分镜。点「继续」先在本机复查，仍须通过独立审核。',w['id']))
             for r in db.execute("SELECT id,bucket FROM attempts WHERE state='pending'"):
                 self.governor.reserve(*r)
             ids = [r[0] for r in db.execute('SELECT id FROM works WHERE deleting=0')]
@@ -528,6 +544,9 @@ class Studio:
                                         json.loads(w['config']).get('mode')=='live'),
                                         '请使用原来的真实服务配置重新启动。','mode')
                                 self.governor.local_load()
+                                if w['block']=='screenplay_recheck':
+                                    ctx = Context(self,w,self.store.files/wid)
+                                    require(ctx._legacy_screenplay(db,w,activate=True),BOARD_MISMATCH,'unresolved')
                                 db.execute("""UPDATE works SET intent='RUN',block=NULL,message=NULL,
                                             epoch=epoch+1,touched=? WHERE id=?""",(time.time_ns(),wid))
                         elif action in ('pause','cancel'):
@@ -714,6 +733,66 @@ def spent(db,wid,key):
                       (wid,key)).fetchone()[0]
 
 
+def planning_decision(db,wid):
+    row = db.execute("""SELECT p.best FROM problems p JOIN works w ON p.work=w.id
+                      WHERE p.work=? AND p.node='screenplay' AND p.issue=? AND p.clear=0
+                      AND json_extract(p.best,'$.confirmed')=w.confirmed""",(wid,PLANNING)).fetchone()
+    return json.loads(row[0]) if row else {}
+
+
+def stalled(db,wid,key):
+    allowance = extras(db,wid,key)
+    for row in db.execute("SELECT * FROM problems WHERE work=? AND node=? AND clear=0",(wid,key)):
+        if key=='screenplay' and row['issue']==PLANNING:
+            best = json.loads(row['best'])
+            if 'phase' in best:
+                if best.get('stop_at',-1)>=allowance:
+                    return True
+                continue
+        if row['stalled'] >= 2+allowance:
+            return True
+    return False
+
+
+def limit(db,wid,key):
+    """Additional room is earned one revision at a time, not a pool of eight retries."""
+    base = 1 if key.startswith('apimart-upload:') else 3
+    if key in BOARD_TEXT:
+        policy = planning_decision(db,wid)
+        base = min(BOARD_FUSE,max(base,policy.get(key,0)))
+    return base+extras(db,wid,key)
+
+
+def planning_progress(db,wid,prior,version,evidence):
+    # Error positions/check names are program-defined; mutable prose is not progress.
+    old = planning_decision(db,wid)
+    phase, findings = evidence['phase'], evidence['findings']
+    require(phase in ('local','review') and isinstance(findings,list) and findings and
+            all(isinstance(f,str) and f.strip() for f in findings),
+            '缺少可核对的分镜检查结果。','evidence')
+    improved = (not old.get('phase') or
+                (old['phase']=='local' and phase=='review') or
+                (old['phase']==phase and set(findings)<set(old['findings'])))
+    stopped = not improved or evidence.get('repeat',False) or findings==['repair_scope']
+    decision = dict(old,version=version,confirmed=find(db,wid)['confirmed'])
+    if stopped:
+        decision.setdefault('phase',phase)
+        decision.setdefault('findings',sorted(set(findings)))
+        decision['stop_at'] = extras(db,wid,'screenplay')
+    else:
+        decision.update(phase=phase,findings=sorted(set(findings)))
+        decision.pop('stop_at',None)
+        for key in BOARD_TEXT:
+            # One next correction, and one review of the new locally valid result.
+            decision[key] = min(BOARD_FUSE,max(3,spent(db,wid,key)-extras(db,wid,key)+1))
+    count = (prior['stalled']+1 if prior else 1) if stopped else 0
+    db.execute('INSERT OR REPLACE INTO problems VALUES (?,?,?,?,?,0)',
+               (wid,'screenplay',PLANNING,encode(decision),count))
+    event(db,wid,'screenplay_decision',version=version,phase=phase,
+          findings=sorted(set(findings)),continue_repair=not stopped)
+    return stopped
+
+
 def media_files(root,obj):
     hashes = {}
     def visit(value):
@@ -836,6 +915,160 @@ class Context:
                         result=json.loads(v['result']),deps=json.loads(v['current_deps']),
                         inputs=json.loads(v['inputs']),evidence=[json.loads(r[0]) for r in reviews])
 
+    def _matches_screenplay(self,v,facts,spec):
+        if (v['work']!=self.work_id or v['node']!='screenplay' or v['scope']!='production'
+                or v['kind'] not in ('text','local:screenplay') or json.loads(v['deps'])
+                or (v['confirmed']!=self.confirmed and v['status']!='passed')):
+            return False
+        payload = json.loads(v['inputs'])
+        request = json.loads(payload['input'])
+        return (payload.pop('deps',None)==[] and payload.get('complex') is False
+                and payload.get('schema')==spec and
+                all(request.get(k)==facts[k] for k in ('plan','style','ratio'))
+                and v['identity']==digest([v['kind'],'production',self._snapshot,payload,{},{}]))
+
+    def _legacy_screenplay(self,db,w,*,activate=False):
+        """Only revive the old empty budget head; never restart a paid job on boot."""
+        from .rules.board import BOARD, SHOT, FIRST_FRAME, temporary_first_frames
+        from .rules.contract import schema, validate
+        wid = self.work_id
+        head = self._head(db,'screenplay')
+        if (self.config.get('mode')!='live' or self.studio.config.get('mode')!='live'
+                or w['phase']!='making:核对分镜' or w['proposal'] or not w['confirmed']
+                or not head or head['review'] or head['status']!='running' or head['result']
+                or not self._confirmed_intake(db) or not self._board_route()
+                or spent(db,wid,'screenplay')!=3 or extras(db,wid,'screenplay')
+                or json.loads(head['current_deps'])
+                or db.execute("""SELECT 1 FROM attempts a WHERE work=? AND state='unconfirmed'
+                        AND NOT EXISTS (SELECT 1 FROM attempts b WHERE b.work=a.work AND b.node=a.node
+                            AND b.version=a.version AND b.state='done' AND b.counted=1)""",(wid,)).fetchone()
+                or db.execute("""SELECT 1 FROM attempts WHERE work=? AND
+                    (version=? OR node='board:review' OR state IN
+                    ('unknown','pending','sending','accepted_lost','text_failed','text_retry','text_authorized'))""",
+                    (wid,head['id'])).fetchone()
+                or db.execute("SELECT 1 FROM problems WHERE work=? AND clear=0 AND stalled>=2",(wid,)).fetchone()):
+            return False
+        prior = db.execute("""SELECT v.*,i.evidence FROM attempts a
+            JOIN versions v ON v.work=a.work AND v.node=a.node AND v.id=a.version
+            JOIN inspections i ON i.work=v.work AND i.node=v.node AND i.version=v.id
+            WHERE a.work=? AND a.node='screenplay' AND a.kind='text' AND a.route='sol'
+              AND a.counted=1 AND a.state='done' AND a.cancel_state IS NULL
+              AND v.status='failed' AND v.kind='text' AND v.result IS NOT NULL AND i.issue=? AND i.passed=0
+              AND a.stamp=(SELECT max(stamp) FROM attempts WHERE work=? AND node='screenplay' AND counted=1)
+            """,(wid,PLANNING,wid)).fetchone()
+        if not prior:
+            return False
+        estimate = json.loads(db.execute(
+            "SELECT data FROM estimates WHERE id=? AND work=? AND confirmed IS NOT NULL",
+            (self.confirmed,wid)).fetchone()[0])
+        facts = dict(plan=estimate['plan'],style=estimate['style'],ratio=estimate['form']['ratio'])
+        design = (dict(BOARD,shots=[dict(SHOT,first_frame=FIRST_FRAME)])
+                  if temporary_first_frames(self.config) else BOARD)
+        spec = schema(design)
+        evidence = json.loads(prior['evidence'])
+        if ('phase' in evidence or evidence.get('version')!=prior['id'] or not evidence.get('reason')
+                or evidence.get('issue')!='planning' or evidence.get('object')!='screenplay'
+                or prior['created']>=head['created']
+                or json.loads(head['inputs'])['instructions']!=json.loads(prior['inputs'])['instructions']
+                or not self._matches_screenplay(prior,facts,spec)
+                or not self._matches_screenplay(head,facts,spec) or head['kind']!='text'
+                or json.loads(json.loads(head['inputs'])['input'])!=dict(facts,repair=evidence['reason'])
+                or not validate(json.loads(prior['result']),design)):
+            return False
+        if activate:
+            # The original version stays failed. This independent local copy still
+            # has to pass both current validation and the paid, independent review.
+            ver = uid()
+            payload = dict(input=encode(facts),schema=spec,complex=False,origin=prior['id'],
+                           result_sha256=digest(json.loads(prior['result'])))
+            identity = digest(['local:screenplay','production',self._snapshot,payload,{},{}])
+            db.execute("""INSERT INTO versions(id,work,node,kind,identity,inputs,result,files,created,
+                    status,confirmed,deps,scope) VALUES(?,?,'screenplay','local:screenplay',?,?,?,
+                    '{}',?,'done',?,'{}','production')""",
+                    (ver,wid,identity,encode(dict(payload,deps=[])),prior['result'],time.time_ns(),self.confirmed))
+            put_head(db,wid,'screenplay',ver,{})
+            event(db,wid,'screenplay_recheck',version=ver,origin=prior['id'],empty=head['id'])
+        return True
+
+    def _board_route(self):
+        from .providers import capability_fingerprint
+        return (capability_fingerprint(self.config,'sol')==
+                capability_fingerprint(self.studio.config,'sol'))
+
+    def screenplay_candidate(self,facts,design):
+        """Read only the current confirmed draft, including its original pending payload."""
+        from .rules.contract import schema
+        wid = self.work_id
+        with self.tx(False) as db:
+            self._check(db)
+            v = self._head(db,'screenplay')
+            if not v:
+                return None
+            matches = self._matches_screenplay(v,facts,schema(design))
+            if v['confirmed']!=self.confirmed and not matches:
+                return None
+            require(not v['review'] and matches and self._board_route(),BOARD_MISMATCH,'unresolved')
+            inputs = json.loads(v['inputs'])
+            if v['status']=='running' and not v['result']:
+                require(v['kind']=='text',BOARD_MISMATCH,'unresolved')
+                return dict(status='pending',inputs=inputs)
+            require(v['result'] and v['status'] in ('failed','done','passed'),BOARD_MISMATCH,'unresolved')
+            result = json.loads(v['result'])
+            if v['kind']=='local:screenplay':
+                require(inputs.get('result_sha256')==digest(result),BOARD_MISMATCH,'unresolved')
+            else:
+                require(db.execute("""SELECT 1 FROM attempts WHERE work=? AND version=? AND node='screenplay'
+                    AND kind='text' AND state='done' AND counted=1 AND route=?""",
+                    (wid,v['id'],self._route('text',inputs)[0])).fetchone(),BOARD_MISMATCH,'unresolved')
+            reviews = db.execute("""SELECT evidence FROM inspections WHERE work=? AND node='screenplay'
+                               AND version=? AND passed=0 ORDER BY stamp""",(wid,v['id']))
+            evidence = [json.loads(r[0]) for r in reviews]
+            require(v['status']!='failed' or evidence,BOARD_MISMATCH,'unresolved')
+            status = 'recheck' if v['kind']=='local:screenplay' and v['status']=='done' else v['status']
+            return dict(status=status,version=v['id'],inputs=inputs,result=result,evidence=evidence)
+
+    def check_screenplay_repeat(self,signature):
+        """Reject A→A or A→B→A before buying another review of the normalized A."""
+        with self.tx(False) as db:
+            self._check(db)
+            v = self._head(db,'screenplay')
+            if v['status']!='done':
+                return
+            match = db.execute("""SELECT i.evidence FROM versions old JOIN inspections i
+                      ON old.id=i.version AND i.work=old.work AND i.node=old.node
+                      WHERE old.work=? AND old.node='screenplay' AND old.status='failed'
+                      AND old.confirmed=? AND i.passed=0 AND i.issue=?
+                      AND json_extract(i.evidence,'$.review_sha256')=?
+                      ORDER BY i.stamp DESC LIMIT 1""",(self.work_id,self.confirmed,PLANNING,signature)).fetchone()
+        if match:
+            proof = json.loads(match[0])
+            self.quality('screenplay',v['id'],False,dict(proof,version=v['id'],repeat=True))
+
+    def _targeted_revision(self,db,key,ver):
+        """Extra automatic room belongs only to a correction of the inspected version."""
+        current = self._head(db,key)
+        board = self._head(db,'screenplay')
+        policy = planning_decision(db,self.work_id)
+        require(policy and current and current['id']==ver and current['kind']=='text' and not current['review']
+                and current['confirmed']==self.confirmed and self.scope==current['scope']=='production'
+                and board and not board['review'] and board['confirmed']==self.confirmed
+                and (key=='screenplay' or (board['status']=='done' and
+                     json.loads(current['deps'])=={'screenplay':board['id']}))
+                and self._board_route() and board['kind']=='text',BOARD_MISMATCH,'unresolved')
+        previous = db.execute("""SELECT v.inputs,v.result,i.evidence FROM versions v JOIN inspections i
+                ON i.work=v.work AND i.node=v.node AND i.version=v.id
+                WHERE v.work=? AND v.node='screenplay' AND v.id=? AND v.status='failed' AND
+                v.confirmed=? AND v.scope='production' AND i.passed=0 AND i.issue=?""",
+                (self.work_id,policy['version'],self.confirmed,PLANNING)).fetchone()
+        require(previous,BOARD_MISMATCH,'unresolved')
+        from .rules.board import repair_request
+        source = json.loads(json.loads(previous['inputs'])['input'])
+        facts = {k:source[k] for k in ('plan','style','ratio')}
+        record = dict(version=policy['version'],inputs=json.loads(previous['inputs']),
+                      result=json.loads(previous['result']))
+        expected = repair_request(facts,record,json.loads(previous['evidence']))
+        require(json.loads(board['inputs']).get('input')==encode(expected),BOARD_MISMATCH,'unresolved')
+
     def _deps(self,db,parents):
         deps = {}
         for key in parents:
@@ -886,6 +1119,10 @@ class Context:
                 '缺少可核对的质检依据。','evidence')
         issue = digest([evidence['issue'],evidence['object'],evidence.get('interval_ms')])
         stopped = False
+        planning = key=='screenplay' and issue==PLANNING and self.scope=='production' and 'phase' in evidence
+        message = BOARD_STALLED if planning else STALLED
+        if planning and evidence.get('findings')==['repair_scope']:
+            message = '局部修订改动了无关分镜内容，已暂停，尚未制作素材。'
         with self.tx() as db:
             self._check(db)
             row = self._head(db,key)
@@ -904,24 +1141,27 @@ class Context:
                 mark_review(db,wid,key)
                 prior = db.execute('SELECT * FROM problems WHERE work=? AND node=? AND issue=?',
                                    (wid,key,issue)).fetchone()
-                best = json.loads(prior['best']) if prior else {}
-                improved = bool(best and best.keys()==measurements.keys()
-                                and all(measurements[k]<=best[k] for k in best)
-                                and any(measurements[k]<best[k] for k in best))
-                stalled = (prior['stalled']+1 if prior and not improved else 0)
-                if not best or improved:
-                    best = measurements
-                db.execute('INSERT OR REPLACE INTO problems VALUES (?,?,?,?,?,0)',
-                           (wid,key,issue,encode(best),stalled))
-                stopped = stalled >= 2 + extras(db,wid,key)
+                if planning:
+                    stopped = planning_progress(db,wid,prior,version,evidence)
+                else:
+                    best = json.loads(prior['best']) if prior else {}
+                    improved = bool(best and best.keys()==measurements.keys()
+                                    and all(measurements[k]<=best[k] for k in best)
+                                    and any(measurements[k]<best[k] for k in best))
+                    stalled = (prior['stalled']+1 if prior and not improved else 0)
+                    if not best or improved:
+                        best = measurements
+                    db.execute('INSERT OR REPLACE INTO problems VALUES (?,?,?,?,?,0)',
+                               (wid,key,issue,encode(best),stalled))
+                    stopped = stalled >= 2 + extras(db,wid,key)
                 if stopped:
-                    block(db,wid,'stalled',STALLED)
+                    block(db,wid,'stalled',message)
             else:
                 db.execute('UPDATE problems SET clear=1 WHERE work=? AND node=? AND issue=?',
-                           (wid,key,issue))
+                           (wid,key,PLANNING if key=='screenplay' and evidence['issue']=='ok' else issue))
             event(db,wid,'quality',node=key,version=version,passed=passed,issue=issue)
         if stopped:
-            raise Problem('stalled',STALLED)
+            raise Problem('stalled',message)
 
     def step(self,key,inputs,fn,*,resource='local'):
         return self._execute(key,inputs,fn,'local:'+resource)
@@ -1223,7 +1463,7 @@ class Context:
         if (not v or v['id']!=row['version'] or v['review'] or v['scope']!='production'
                 or v['work']!=wid or v['node']!=key or v['kind']!='text'
                 or v['confirmed']!=self.confirmed or v['status']!='running' or v['result']
-                or spent(db,wid,key)>=3+extras(db,wid,key)
+                or spent(db,wid,key)>=limit(db,wid,key)
                 or db.execute("""SELECT 1 FROM attempts WHERE work=? AND node=? AND id!=?
                     AND (state IN ('unknown','text_retry','text_authorized','pending')
                       OR (state='unconfirmed' AND ?=0))""",
@@ -1396,16 +1636,20 @@ class Context:
             if prior:
                 require(background and prior['version']==ver and self._can_supplement(db,prior),
                         '不能确认这是同一份文字任务，已停止补发。','unresolved')
-            maximum = (1 if self.trial else (1 if kind==UPLOAD else 3) + extras(db,wid,key))
+            maximum = (1 if self.trial else 1+extras(db,wid,key) if kind==UPLOAD
+                       else limit(db,wid,key))
+            if key in BOARD_TEXT and maximum>3+extras(db,wid,key):
+                self._targeted_revision(db,key,ver)
+            message = BOARD_LIMIT if key in BOARD_TEXT and maximum>=BOARD_FUSE else LIMIT
             exhausted = spent(db,wid,key) >= maximum
             if exhausted:
-                block(db,wid,'upload_recheck' if kind==UPLOAD else 'budget',LIMIT)
+                block(db,wid,'upload_recheck' if kind==UPLOAD else 'budget',message)
             else:
                 db.execute("""INSERT INTO attempts(id,work,node,version,kind,route,bucket,stamp,state,code)
                    VALUES(?,?,?,?,?,?,?,?,'sending',?)""",
                    (attempt,wid,key,ver,kind,route,bucket,time.time_ns(),'connecting' if background else None))
         if exhausted:
-            raise Problem('upload_recheck' if kind==UPLOAD else 'budget',LIMIT)
+            raise Problem('upload_recheck' if kind==UPLOAD else 'budget',message)
         started = False
         @contextmanager
         def before_send(*, handshake=False):
@@ -1507,8 +1751,8 @@ class Context:
                             db.execute('INSERT OR REPLACE INTO image_upload_holds VALUES (?,?,?)',
                                        (wid,key,int(time.time())+max(60,int(delay))))
                         block(db,wid,'upload_recheck',error.message)
-                    elif state=='failed' and not text_limit(db,wid,attempt) and spent(db,wid,key)>=3+extras(db,wid,key):
-                        block(db,wid,'budget',LIMIT)
+                    elif state=='failed' and not text_limit(db,wid,attempt) and spent(db,wid,key)>=limit(db,wid,key):
+                        block(db,wid,'budget',message)
             studio.governor.feedback(bucket,'429' if error.status==429 else code)
             raise error from None
 
@@ -1626,7 +1870,7 @@ class Context:
                     if lost:
                         block(db,self.work_id,'lost',error.message)
                     elif (terminal and not text_limit(db,self.work_id,attempt)
-                            and spent(db,self.work_id,row['node'])>=3+extras(db,self.work_id,row['node'])):
+                            and spent(db,self.work_id,row['node'])>=limit(db,self.work_id,row['node'])):
                         block(db,self.work_id,'budget',LIMIT)
                 if terminal:
                     studio.governor.release(attempt)

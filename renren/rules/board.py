@@ -250,6 +250,18 @@ def _check_revision(board, request):
     insist(board == expected, "局部修订改动了无关分镜内容，已暂停，尚未制作素材。", "repair_scope")
 
 
+def repair_request(facts, record, issue):
+    request = dict(facts, repair_of=record["version"], repair=issue["reason"],
+                   previous_board=record["result"])
+    if issue.get("findings") == ["repair_scope"]:
+        # A granted retry must never take collateral changes as its new baseline.
+        prior = json.loads(record["inputs"]["input"])
+        request.update(previous_board=prior["previous_board"], repair=prior["repair"])
+    if issue.get("only_fields"):
+        request["only_fields"] = issue["only_fields"]
+    return request
+
+
 def _draft(ctx, facts, design, direction):
     # Studio binds requests to the confirmed story, schema and provider before returning them.
     lookup = getattr(ctx, "screenplay_candidate", None)
@@ -262,14 +274,7 @@ def _draft(ctx, facts, design, direction):
     else:
         if record and record["status"] == "failed":
             issue = next(e for e in reversed(record["evidence"]) if e["issue"] != "ok")
-            request = dict(facts, repair_of=record["version"], repair=issue["reason"],
-                           previous_board=record["result"])
-            if issue.get("findings") == ["repair_scope"]:
-                # A granted retry must never take collateral changes as its new baseline.
-                prior = json.loads(record["inputs"]["input"])
-                request.update(previous_board=prior["previous_board"], repair=prior["repair"])
-            if issue.get("only_fields"):
-                request["only_fields"] = issue["only_fields"]
+            request = repair_request(facts, record, issue)
         result = ask(ctx, "screenplay", direction, request, design)
     insist(validate(result, design), "分镜缺少必要字段，已暂停。请检查模型的结构化输出能力。", "invalid_review")
     board = deepcopy(result)  # Preserve raw evidence; normalization and derived fields are local only.
@@ -296,8 +301,7 @@ def prepare(ctx, estimate, ratio):
     remaining = {}
     while True:
         board, film = _draft(ctx, facts, design, direction)
-        if hasattr(ctx, "check_screenplay_repeat"):
-            ctx.check_screenplay_repeat()
+        signature = None
         try:
             shots = validate_board(board, estimate)
         except Problem as ex:
@@ -306,6 +310,10 @@ def prepare(ctx, estimate, ratio):
             phase, reason = "local", ex.message
             findings, fields = getattr(ex, "findings", [ex.message]), getattr(ex, "paths", [])
         else:
+            # Compare what the reviewer will actually see, not cosmetic changes to raw JSON.
+            signature = digest(board)
+            if hasattr(ctx, "check_screenplay_repeat"):
+                ctx.check_screenplay_repeat(signature)
             checks = ["原意、对白和结尾留白","动机和信息揭晓次序","逐镜动作、反应与剪点",
                       "场景状态、轴线和交接","参考视角和画幅可拍性","时长、自然语速和必要停顿"]
             if any(first_frame_for(shot) for shot in shots):
@@ -317,7 +325,7 @@ def prepare(ctx, estimate, ratio):
             phase, reason = "review", encoded(problems)
             findings, fields = sorted(p["check"] for p in problems), []
         mark(ctx, "screenplay", issue="planning", reason=reason,
-             findings=findings, phase=phase, only_fields=fields)
+             findings=findings, phase=phase, only_fields=fields, review_sha256=signature)
         # Studio also enforces progress across restarts. Guard this loop even with a test double.
         if phase in remaining and not set(findings) < remaining[phase]:
             raise Problem("stalled", "分镜修订未减少问题，已暂停，尚未制作素材。")

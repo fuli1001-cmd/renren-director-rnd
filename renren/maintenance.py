@@ -14,7 +14,8 @@ import time
 
 from .errors import Problem
 from .storage import Store, event, find, uid, encode, fingerprint, private_file, digest, reviewed
-from .studio import Context, Pending, Studio, HARD, LIMIT, STALLED, TEXT_LIMIT, UNKNOWN, UPLOAD, UPLOAD_REVIEW, block, extras, require, spent
+from .studio import (BOARD_LIMIT, BOARD_TEXT, Context, Pending, Studio, HARD, LIMIT, STALLED,
+                     TEXT_LIMIT, UNKNOWN, UPLOAD, UPLOAD_REVIEW, block, extras, limit, require, spent, stalled)
 
 
 def _reevaluate(db, w):
@@ -22,16 +23,24 @@ def _reevaluate(db, w):
     if w['block'] not in HARD:
         return
     code, message = None, None
-    for row in db.execute("SELECT node,stalled FROM problems WHERE work=? AND clear=0",(wid,)):
-        if row['stalled'] >= 2 + extras(db,wid,row['node']):
+    for row in db.execute("SELECT DISTINCT node FROM problems WHERE work=? AND clear=0",(wid,)):
+        if stalled(db,wid,row['node']):
             code, message = 'stalled', STALLED
     for row in db.execute("""SELECT node FROM attempts WHERE work=? GROUP BY node
                             HAVING max(state='unknown')=0 AND max(state='pending')=0""",(wid,)):
         key = row[0]
         last = db.execute("""SELECT state FROM attempts WHERE work=? AND node=? AND counted=1
                            ORDER BY stamp DESC LIMIT 1""",(wid,key)).fetchone()
-        if last and last[0]!='done' and spent(db,wid,key) >= (1 if key.startswith('apimart-upload:') else 3) + extras(db,wid,key):
+        if not last or spent(db,wid,key)<limit(db,wid,key):
+            continue
+        if last[0]!='done':
             code, message = ('upload_recheck' if key.startswith('apimart-upload:') else 'budget'), LIMIT
+        elif key in BOARD_TEXT and db.execute("""SELECT 1 FROM heads h JOIN versions v ON h.version=v.id
+                WHERE h.work=? AND h.node=? AND v.status='running' AND v.result IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM attempts WHERE work=h.work AND version=v.id)""",
+                (wid,key)).fetchone():
+            # Last revision returned; the next one hit its cost guard *before* a send.
+            code, message = 'budget', BOARD_LIMIT
     if db.execute("""SELECT 1 FROM attempts a JOIN image_uploads i ON i.attempt=a.id
                     WHERE a.work=? AND a.state='done' AND a.pending=1
                     AND json_extract(i.result,'$.charged')=1""",(wid,)).fetchone():
@@ -115,7 +124,7 @@ def _authorize_text(db,w,args):
     require(len(rows)==1,'未找到唯一、可授权的原文字步骤，不会新增调用。')
     row = rows[0]
     # Spend remaining normal allowance before adding any new budget.
-    if spent(db,args.work,args.node)>=3+extras(db,args.work,args.node):
+    if spent(db,args.work,args.node)>=limit(db,args.work,args.node):
         db.execute('INSERT INTO grants VALUES(?,?,?,?,?,?)',
                    (uid(),args.work,args.node,1,args.reason,time.time_ns()))
     db.execute("UPDATE attempts SET state='text_authorized' WHERE id=?",(row['id'],))
@@ -140,7 +149,6 @@ def operate(db,args):
         require(not w['deleting'] and not w['trash'] and w['phase']!='trial' and w['block'] in ('budget','stalled','lost','upload_recheck','upload_expired'),
                 '请先核查达到尝试或无改善上限的作品。')
         require(1<=args.count<=10,'一次仅可为一个步骤追加 1 至 10 次。')
-        allowance = extras(db,args.work,args.node)
         lost = db.execute("SELECT id FROM attempts WHERE work=? AND node=? AND state='accepted_lost'",
                           (args.work,args.node)).fetchone()
         done_upload = db.execute("""SELECT expires_at FROM image_uploads i JOIN attempts a ON i.attempt=a.id
@@ -149,9 +157,8 @@ def operate(db,args):
         eligible_upload = args.node.startswith('apimart-upload:') and (
             not done_upload or done_upload[0]<=int(time.time())+300)
         require(lost or ((eligible_upload or not args.node.startswith('apimart-upload:')) and
-                spent(db,args.work,args.node)>=(1 if eligible_upload else 3)+allowance) or db.execute(
-            'SELECT 1 FROM problems WHERE work=? AND node=? AND clear=0 AND stalled>=?',
-            (args.work,args.node,2+allowance)).fetchone(),'该步骤未达到上限。')
+                spent(db,args.work,args.node)>=limit(db,args.work,args.node)) or
+                stalled(db,args.work,args.node),'该步骤未达到上限。')
         if lost:
             db.execute("UPDATE attempts SET state='lost_released' WHERE id=?",(lost['id'],))
         db.execute('INSERT INTO grants VALUES(?,?,?,?,?,?)',
