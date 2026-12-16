@@ -1022,6 +1022,35 @@ class Context:
         return (capability_fingerprint(self.config,'sol')==
                 capability_fingerprint(self.studio.config,'sol'))
 
+    def reuse_legacy_board_review(self,payload):
+        """An exact legacy audit may already be accepted or need receipt recovery."""
+        from .providers import capability_fingerprint
+        from .rules.board import review_answer_ok
+        key = 'board:review'
+        with self.tx(False) as db:
+            self._check(db)
+            v = self._head(db,key)
+            if not v or v['review'] or v['scope']!=self.scope or v['kind']!='text':
+                return False
+            deps = self._deps(db,payload.get('deps',[]))
+            bare = {k:value for k,value in payload.items() if k!='deps'}
+            if (json.loads(v['current_deps'])!=deps or json.loads(v['inputs'])!=payload or
+                    v['identity']!=self._identity('text',bare,deps)):
+                return False
+            route,_ = self._route('text',bare)
+            if capability_fingerprint(self.config,route)!=capability_fingerprint(self.studio.config,route):
+                return False
+            if v['status'] in ('done','passed') and v['result']:
+                review = json.loads(payload['input'])
+                if not review_answer_ok(json.loads(v['result']),review['checks'],review['observed_times_ms']):
+                    return False
+                states = ('done',)
+            else:
+                states = ('pending','text_retry','text_authorized') if v['status']=='running' else ()
+            return any(row['state'] in states for row in db.execute("""SELECT state FROM attempts
+                      WHERE work=? AND node=? AND version=? AND kind='text' AND route=? AND counted=1""",
+                      (self.work_id,key,v['id'],route)))
+
     def screenplay_candidate(self,facts,design):
         """Read only the current confirmed draft, including its original pending payload."""
         from .rules.contract import schema

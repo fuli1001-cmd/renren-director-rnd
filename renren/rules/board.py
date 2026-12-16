@@ -6,7 +6,7 @@ import json
 from ..director import _plain, _speech_time
 from ..errors import Problem
 from ..storage import digest
-from .contract import ask, encoded, local, mark, validate
+from .contract import ask, encoded, local, mark, request_payload, validate
 
 USE = {"asset": str, "view": str, "fixed": str, "variable": str}
 FIRST_FRAME = {"asset": str, "view": str}
@@ -85,20 +85,52 @@ def index_unique(rows, field):
     return table
 
 
-def inspect(ctx, key, data, checks, *, deps=(), images=(), times=(), complex=False):
-    """Each question requires its own answer tied to submitted frames when present."""
-    duty = ("独立质检，不得接受制作方自评。逐一回答 checks，check 原样返回检查名，不得合并。"
+MEDIA_REVIEW = ("独立质检，不得接受制作方自评。逐一回答 checks，check 原样返回检查名，不得合并。"
             "计划是核对依据而非实拍证明；有图时必须独立观察实图；按时码序列说明看到什么、何时发生，"
             "at_ms 只能取实际提供的时码（无时码填0）。仅有直接证据可写 supported，"
             "实质矛盾填 wrong 并提供最小修复建议，缺观测填 missing；不能假称听过音频。"
             "按本片风格和留白判断，动作可等效表达，反应不得抢在线索之前，不把遮挡、合法换装当作穿帮。")
-    item = ask(ctx, key, duty, {"checks": checks, "observed_times_ms": list(times), "data": data},
-               GATE, deps=deps, images=images, complex=complex)
+
+STORYBOARD_REVIEW = (
+    "这是开拍前的独立分镜审核，只审核拍摄计划，不验收成片，不接受制作方自评。"
+    "输入 data.film 中的用户原故事（plan.text）、已确认情节、对白、结尾、风格和画幅，"
+    "以及 data.board 中的镜头文字、状态、参考视角描述和计划时点，是本阶段的直接证据。"
+    "不需成片画面、实拍音轨或已生成的参考图；不得把没有这些素材判为 missing，也不得声称已看过、听过或实测。"
+    "逐一回答 checks，check 原样返回，不得合并。对每项判断，在 observation 指出相关故事内容、镜号或分镜字段与具体依据；"
+    "此阶段没有实拍时码，at_ms 一律填 0，可在说明中引用计划时点。"
+    "文字证据具体且满足规则填 supported；有矛盾填 wrong 并给出最小修正；"
+    "缺少该项必需的故事或分镜信息、因此不能作判断时才填 missing，并说明缺什么。"
+    "按原意与风格判断，保留有意留白；不要因为没解释用户有意留白的内容而拒绝。"
+)
+
+
+def review_answer_ok(item, checks, times):
+    if not validate(item, GATE):
+        return False
     answers = item["findings"]
-    ok = len(answers) == len(checks) and {a["check"] for a in answers} == set(checks)
-    ok = ok and all(a["at_ms"] in (times or (0,)) and a["answer"].strip() and a["observation"].strip()
-                    for a in answers)
-    if not ok or any(a["verdict"] == "missing" for a in answers):
+    return (len(answers) == len(checks) and {a["check"] for a in answers} == set(checks)
+            and all(a["at_ms"] in (times or (0,)) and a["answer"].strip() and
+                    a["observation"].strip() and a["verdict"] != "missing" for a in answers))
+
+
+def inspect(ctx, key, data, checks, *, deps=(), images=(), times=(), complex=False):
+    """Each question requires its own answer tied to the evidence for this stage."""
+    evidence = {"checks": checks, "observed_times_ms": list(times), "data": data}
+    planning = key == "board:review"
+    duty = STORYBOARD_REVIEW if planning else MEDIA_REVIEW
+    if planning:
+        insist(not images and not times, "分镜审核只接收拍摄计划。", "invalid_review")
+        legacy = getattr(ctx, "reuse_legacy_board_review", None)
+        if legacy and legacy(request_payload(MEDIA_REVIEW, evidence, GATE, deps=deps, complex=complex)):
+            duty = MEDIA_REVIEW
+    item = ask(ctx, key, duty, evidence, GATE, deps=deps, images=images, complex=complex)
+    answers = item["findings"]
+    if not review_answer_ok(item, checks, times):
+        if planning:
+            missing = [check for check in checks if any(
+                a["check"] == check and a["verdict"] == "missing" for a in answers)]
+            detail = "需补足的检查项：" + "、".join(missing) + "。" if missing else ""
+            raise Problem("missing_review", "分镜审核没有取得足够的故事或分镜依据，尚未开始制作素材。" + detail)
         raise Problem("missing_review", "缺少与本片对应的可复查证据，已暂停该步骤。请核对评审能力和实际素材。")
     mark(ctx, key, reason="逐项记录核对结果和观测位置。", findings=answers)
     return [a for a in answers if a["verdict"] == "wrong"]
