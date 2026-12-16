@@ -74,7 +74,9 @@ class StoryboardEvidence(unittest.TestCase):
             with self.studio._lease(self.wid) as root:
                 self.studio._run(self.wid,root)
         self.assertEqual(len(new),1)
-        self.assertEqual(request(new[0]),request(old[1]))
+        previously = request(old[1])
+        previously["data"]["film"] = board.review_film(previously["data"]["film"])
+        self.assertEqual(request(new[0]),previously)
         self.assertNotEqual(instructions(new[0]),instructions(old[1]))
         attempts = self.review_records()
         self.assertEqual(attempts[0],initial[0])

@@ -91,7 +91,7 @@ MEDIA_REVIEW = ("独立质检，不得接受制作方自评。逐一回答 check
             "实质矛盾填 wrong 并提供最小修复建议，缺观测填 missing；不能假称听过音频。"
             "按本片风格和留白判断，动作可等效表达，反应不得抢在线索之前，不把遮挡、合法换装当作穿帮。")
 
-STORYBOARD_REVIEW = (
+STORYBOARD_REVIEW_V1 = (
     "这是开拍前的独立分镜审核，只审核拍摄计划，不验收成片，不接受制作方自评。"
     "输入 data.film 中的用户原故事（plan.text）、已确认情节、对白、结尾、风格和画幅，"
     "以及 data.board 中的镜头文字、状态、参考视角描述和计划时点，是本阶段的直接证据。"
@@ -102,6 +102,44 @@ STORYBOARD_REVIEW = (
     "缺少该项必需的故事或分镜信息、因此不能作判断时才填 missing，并说明缺什么。"
     "按原意与风格判断，保留有意留白；不要因为没解释用户有意留白的内容而拒绝。"
 )
+
+
+STORYBOARD_REVIEW = STORYBOARD_REVIEW_V1 + (
+    "\n拍摄方案预估中的 action_ms、pause_ms、overlap_ms 是估时参考，不是单镜或单段的硬时刻。"
+    "pause_ms=0 不等于不能短等；不要仅因镜内动作或停顿和估时不同而判错。"
+    "分别判断动作及物理时序、对白语速、叙事停顿及全片时长，不把同一根因重复判在多个检查项。"
+    "继续核对真实因果、可见动作、对白、结尾及可拍性；硬性的全片时长由程序按用户已确认的成片区间校验。"
+)
+TIMING_V1 = "时长、自然语速和必要停顿"
+TIMING_CHECKS = ("动作与物理时序可拍性", "对白时长与自然语速", "叙事停顿与全片节奏")
+FIRST_FRAME_CHECK = "显式首帧确实是画面开始，且没有放弃原本必需的人物、空间或道具参考"
+BASE_CHECKS = ("原意、对白和结尾留白", "动机和信息揭晓次序", "逐镜动作、反应与剪点",
+               "场景状态、轴线和交接", "参考视角和画幅可拍性")
+
+
+def storyboard_checks(board, *, legacy=False):
+    return [*BASE_CHECKS, *((TIMING_V1,) if legacy else TIMING_CHECKS),
+            *([FIRST_FRAME_CHECK] if any(first_frame_for(s) for s in board["shots"]) else [])]
+
+
+def review_film(film):
+    # These are estimator internals, not user constraints or evidence of how
+    # long an individual shot must be. Legacy requests retain their exact bytes.
+    advisory = {"start_ms","duration_ms","action_ms","pause_ms","speech_ms","overlap_ms"}
+    plan = {k:v for k,v in film["plan"].items() if k not in advisory}
+    return dict(film, plan=dict(plan,beats=[{k:v for k,v in b.items() if k not in advisory}
+                                          for b in plan["beats"]]))
+
+
+
+def physical_timeline(board):
+    return [(s["beat"],s["duration_ms"],s["cue_ms"],s["reaction_ms"],
+             [v["at_ms"] for v in s["states"]]) for s in board["shots"]]
+
+
+def review_progress(old, evidence):
+    before, after = set(old["findings"]), set(evidence["findings"])
+    return not (after & set(old.get("retired", ()))) and after < before
 
 
 def review_answer_ok(item, checks, times):
@@ -121,8 +159,18 @@ def inspect(ctx, key, data, checks, *, deps=(), images=(), times=(), complex=Fal
     if planning:
         insist(not images and not times, "分镜审核只接收拍摄计划。", "invalid_review")
         legacy = getattr(ctx, "reuse_legacy_board_review", None)
-        if legacy and legacy(request_payload(MEDIA_REVIEW, evidence, GATE, deps=deps, complex=complex)):
-            duty = MEDIA_REVIEW
+        if legacy:
+            candidates = [(MEDIA_REVIEW, checks)]
+            if checks == storyboard_checks(data["board"]):
+                old_checks = storyboard_checks(data["board"], legacy=True)
+                candidates.extend([(MEDIA_REVIEW, old_checks), (STORYBOARD_REVIEW_V1, old_checks)])
+            for old_duty, old_checks in candidates:
+                old_evidence = dict(evidence, checks=old_checks)
+                if legacy(request_payload(old_duty,old_evidence,GATE,deps=deps,complex=complex)):
+                    duty, evidence, checks = old_duty, old_evidence, old_checks
+                    break
+        if duty == STORYBOARD_REVIEW and duty not in (MEDIA_REVIEW,STORYBOARD_REVIEW_V1):
+            evidence = dict(evidence,data=dict(data,film=review_film(data["film"])))
     item = ask(ctx, key, duty, evidence, GATE, deps=deps, images=images, complex=complex)
     answers = item["findings"]
     if not review_answer_ok(item, checks, times):
@@ -346,26 +394,31 @@ def prepare(ctx, estimate, ratio):
             signature = digest(board)
             if hasattr(ctx, "check_screenplay_repeat"):
                 ctx.check_screenplay_repeat(signature)
-            checks = ["原意、对白和结尾留白","动机和信息揭晓次序","逐镜动作、反应与剪点",
-                      "场景状态、轴线和交接","参考视角和画幅可拍性","时长、自然语速和必要停顿"]
-            if any(first_frame_for(shot) for shot in shots):
-                checks.append("显式首帧确实是画面开始，且没有放弃原本必需的人物、空间或道具参考")
+            checks = storyboard_checks(board)
             problems = inspect(ctx, "board:review", {"film":film, "board":board}, checks,
                 deps=["screenplay"], complex=len(board["scenes"])>1)
             if not problems:
                 break
             phase, reason = "review", encoded(problems)
             findings, fields = sorted(p["check"] for p in problems), []
-        mark(ctx, "screenplay", issue="planning", reason=reason,
-             findings=findings, phase=phase, only_fields=fields, review_sha256=signature)
+        progress = dict(findings=findings)
+        mark(ctx, "screenplay", issue="planning", reason=reason, phase=phase,
+             only_fields=fields, review_sha256=signature, **progress)
         # Studio also enforces progress across restarts. Guard this loop even with a test double.
-        if phase in remaining and not set(findings) < remaining[phase]:
-            raise Problem("stalled", "分镜修订未减少问题，已暂停，尚未制作素材。")
-        remaining[phase] = set(findings)
+        previous = remaining.get(phase)
+        if previous:
+            improved = review_progress(previous,progress) if phase == "review" else set(findings)<set(previous["findings"])
+            if not improved:
+                raise Problem("stalled", "分镜修订未减少问题，已暂停，尚未制作素材。")
+            progress["retired"] = sorted(set(previous.get("retired",())) | (set(previous["findings"])-set(findings)))
+        remaining[phase] = progress
     mark(ctx, "screenplay", reason="原文、镜序、台词、时间和状态衔接已复核。")
     _timing(estimate, sum(s["duration_ms"] for s in shots), exported=False)
     # Per-shot snapshots contain the active state values, not the entire previous film.
     for s in shots:
         local(ctx, "plan:"+s["id"], {"shot":s, "style":estimate["style"],"ratio":ratio,
                                      "palette":board["palette"],"soundscape":board["soundscape"]})
+    halt = getattr(ctx, "pause_after_timing_review", None)
+    if halt:
+        halt()
     return board
