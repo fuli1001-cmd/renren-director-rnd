@@ -319,26 +319,31 @@ function perform(item, action) {
   if (action === "play") return play(item);
   if (action === "revise") return proposal(item);
   if (action === "pause" || action === "restore") return change(item, action);
-  const [heading, text] = prompts[action];
+  const afterReview = action === "resume" && item.resume_scope === "timing_review_and_make";
+  const [heading, text] = afterReview
+    ? ["复审通过后继续制作？","会复用已有分镜，用新版规则独立复审一次。通过后直接继续制作，可能产生费用。"]
+    : prompts[action];
   const current = openDialog(heading);
   panel.append(node("p", item.title), node("p", text));
   const footer = node("footer");
   if (action === "resume" && item.actions.includes("cancel")) {
     footer.append(button("取消制作", () => perform(item, "cancel")));
   }
-  const ok = button(actionNames[action], () => change(item, action, current),
+  const ok = button(afterReview ? "复审并继续制作" : actionNames[action],
+                    () => change(item, action, current, afterReview ? "timing_review_and_make" : undefined),
                     action === "purge" ? "destructive" : "primary");
   ok.id = "confirm-action";
   footer.append(ok);
   panel.append(footer);
 }
 
-async function change(item, action, current) {
+async function change(item, action, current, resumeScope) {
   if (pending.has(item.id)) return;
   pending.add(item.id);
   if (current) lock(true);
   try {
-    const result = await request(workPath(item.id) + "/" + action, action === "purge" ? {confirm:true} : {});
+    const body = action === "purge" ? {confirm:true} : resumeScope ? {resume_scope:resumeScope} : {};
+    const result = await request(workPath(item.id) + "/" + action, body);
     if (current === session && current) { lock(false); closeDialog(); }
     const notices = {
       trash:"已移入回收站", purge:result.state === "deleted" ? "已彻底删除" : "正在清理，作品已不能还原",

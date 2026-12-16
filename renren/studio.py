@@ -33,6 +33,7 @@ UPLOAD_EXPIRED = '首帧图片链接已过期或剩余时间不足，未自动�
 HARD = {'unknown','budget','stalled','lost','upload_billing','upload_recheck','upload_expired','text_limit'}
 FORM = {'story','title','style','ratio'}
 BOARD_TEXT = ('screenplay','board:review')
+TIMING_REVIEW_RESUME = 'timing_review_and_make'
 BOARD_FUSE = 8
 PLANNING = digest(['planning','screenplay',None])
 BOARD_OK = digest(['ok','screenplay',None])
@@ -244,7 +245,7 @@ class Studio:
                     eligible = False
                 if eligible:
                     db.execute("UPDATE works SET block='board_timing_recheck',message=? WHERE id=?",
-                               ('已保留修订后的分镜。点「继续」用新版规则独立重审一次，不重编分镜。',w['id']))
+                               ('已保留修订后的分镜。新版页面可确认复审通过后直接继续制作，可能产生费用。',w['id']))
             for r in db.execute("SELECT id,bucket FROM attempts WHERE state='pending'"):
                 self.governor.reserve(*r)
             ids = [r[0] for r in db.execute('SELECT id FROM works WHERE deleting=0')]
@@ -478,7 +479,9 @@ class Studio:
                        LIMIT ? OFFSET ?""",(bool(trash),size,(page-1)*size))
             items = [dict(id=w['id'],title=w['title'],state=display(w),actions=actions(w),
                           thumbnail=f"/api/works/{w['id']}/media/thumb" if w['thumb'] else None,
-                          progress=w['progress'], **card_activity(db,w,active)) for w in rows]
+                          progress=w['progress'], **card_activity(db,w,active),
+                          **({'resume_scope': TIMING_REVIEW_RESUME}
+                             if w['block']=='board_timing_recheck' and not w['trash'] else {})) for w in rows]
         return dict(page=page,size=size,total=total,items=items)
 
     def detail(self, wid):
@@ -517,6 +520,10 @@ class Studio:
             with self.store.tx() as db:
                 w = find(db,wid)
                 require(w['created'] is not None, '作品尚未创建。','not_found',404)
+                if 'resume_scope' in body:
+                    require(action=='resume' and w['block']=='board_timing_recheck' and
+                            body['resume_scope']==TIMING_REVIEW_RESUME,
+                            '作品状态已变化，请刷新后再继续。','stale')
                 if action=='purge':
                     require(body.get('confirm') is True and w['trash'],'请确认要彻底删除这部作品。')
                     pending = list(db.execute("SELECT id FROM attempts WHERE work=? AND state='pending'",(wid,)))
@@ -560,7 +567,9 @@ class Studio:
                                     require(ctx._legacy_screenplay(db,w,activate=True),BOARD_MISMATCH,'unresolved')
                                 if w['block']=='board_timing_recheck':
                                     ctx = Context(self,w,self.store.files/wid)
-                                    require(ctx._upgrade_timing_review(db,w,activate=True),BOARD_MISMATCH,'unresolved')
+                                    require(ctx._upgrade_timing_review(db,w,activate=True,
+                                            continue_make=body.get('resume_scope')==TIMING_REVIEW_RESUME),
+                                            BOARD_MISMATCH,'unresolved')
                                 db.execute("""UPDATE works SET intent='RUN',block=NULL,message=NULL,
                                             epoch=epoch+1,touched=? WHERE id=?""",(time.time_ns(),wid))
                         elif action in ('pause','cancel'):
@@ -1037,7 +1046,7 @@ class Context:
             event(db,wid,'screenplay_recheck',version=ver,origin=prior['id'],empty=head['id'])
         return True
 
-    def _upgrade_timing_review(self,db,w,*,activate=False):
+    def _upgrade_timing_review(self,db,w,*,activate=False,continue_make=False):
         """One safe re-audit of a repaired board from the old coarse timing gate."""
         from .providers import capability_fingerprint
         from .rules.board import (BOARD, SHOT, FIRST_FRAME, GATE, TIMING_V1, MEDIA_REVIEW,
@@ -1149,7 +1158,10 @@ class Context:
                        '{}',?,'done',?,'{}','production')""",
                        (ver,wid,identity,encode(dict(payload,deps=[])),head['result'],time.time_ns(),self.confirmed))
             put_head(db,wid,'screenplay',ver,{})
-            event(db,wid,'board_timing_recheck',version=ver,origin=head['id'],board_review_attempts=used)
+            # Only the new, explicit resume action grants production after review.
+            # Keep this in the event, not in the existing provider request identity.
+            scope = {'continue_make':True} if continue_make else {}
+            event(db,wid,'board_timing_recheck',version=ver,origin=head['id'],board_review_attempts=used,**scope)
         return True
 
     def _timing_review_slot(self,db,key,ver):
@@ -1186,15 +1198,23 @@ class Context:
         return used+1
 
     def pause_after_timing_review(self):
-        # The one-off recovery approves only this review, not a first media order.
+        # Old activations and empty-body clients authorized only the review.
         wid = self.work_id
         with self.tx() as db:
             self._check(db)
             head = self._head(db,'screenplay')
             if (not head or head['status']!='passed' or head['kind']!='local:screenplay' or
-                    not json.loads(head['inputs']).get('review_upgrade') or
                     db.execute("SELECT 1 FROM events WHERE work=? AND kind='board_timing_recheck_complete'",
                                (wid,)).fetchone()):
+                return
+            inputs = json.loads(head['inputs'])
+            if not inputs.get('review_upgrade'):
+                return
+            saved = db.execute("SELECT data FROM events WHERE work=? AND kind='board_timing_recheck'",(wid,)).fetchone()
+            binding = json.loads(saved[0]) if saved else {}
+            if (binding.get('continue_make') is True and binding.get('version')==head['id'] and
+                    binding.get('origin')==inputs.get('origin') and
+                    binding.get('board_review_attempts')==inputs['review_upgrade']):
                 return
             db.execute("""UPDATE works SET block='board_timing_verified',intent='PAUSE',
                           message=?,epoch=epoch+1 WHERE id=?""",

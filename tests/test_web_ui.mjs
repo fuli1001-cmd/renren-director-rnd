@@ -175,3 +175,19 @@ for (const [state,activity] of [["paused","已暂停"],["failed","制作中断"]
   assert.doesNotMatch(currentCard().textContent,/刷新/);
 }
 console.log("Passed: queued, stage, wait, deadline, reconnect without fake progress, pause, failure, blocked, done.");
+
+for (const scoped of [false,true]) {
+  const special = scoped ? ',resume_scope:"timing_review_and_make"' : '';
+  vm.runInContext('perform({id:"work",title:"旧作品",actions:["resume"]' + special + '},"resume")',ctx);
+  const panel = get("#panel");
+  assert.equal(panel.textContent.includes("可能产生费用"),scoped);
+  const confirmation = panel.children.at(-1).children.find(b=>b.id==="confirm-action");
+  assert.equal(confirmation.textContent,scoped ? "复审并继续制作" : "继续");
+  const pendingResume = confirmation.onclick();
+  const req = requests.shift();
+  assert.equal(req.path,"/api/works/work/resume");
+  assert.deepEqual(req.body,scoped ? {resume_scope:"timing_review_and_make"} : {});
+  req.reply({id:"work",state:"working"});
+  await pendingResume;
+}
+console.log("Passed: old work re-review explicitly authorizes production only on the new confirmation.");
