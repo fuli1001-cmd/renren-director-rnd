@@ -1,11 +1,16 @@
 """Offline checks: synthetic storyboard, real Studio and local test-only HTTP transport."""
 from copy import deepcopy
+from hashlib import sha256
+from types import SimpleNamespace
+from unittest.mock import patch
 import json
 import unittest
 
+from renren import maintenance
 from renren.errors import Problem
+from renren.studio import Studio
 from renren.rules import board
-from renren.rules.contract import validate
+from renren.rules.contract import ask, validate
 import test_confirmed_capabilities as confirmed
 from test_director import reference_board
 from test_providers_contract import endpoint
@@ -117,10 +122,50 @@ class ProductionBoard(unittest.TestCase):
         drift["shots"][1]["description"] = "山中突然起雾"
         with endpoint([response(bad), response(drift)]) as calls, self.assertRaises(Problem) as exc:
             board.prepare(ctx, estimate, "9:16")
-        self.assertEqual(exc.exception.code, "repair_scope")
+        self.assertEqual(exc.exception.code, "stalled")
+        self.assertIn("无关", self.studio.detail(self.wid)["message"])
         self.assertEqual(len(calls), 2)
+        self.assertNotIn("resume", self.studio.list_works()["items"][0]["actions"])
+        with self.assertRaises(Problem):
+            self.studio.action(self.wid, "resume")
+        with self.studio.store.tx() as db:
+            maintenance.operate(db, SimpleNamespace(command="grant", work=self.wid,
+                                node="screenplay", count=1, reason="离线测试有界重试"))
+        self.studio.action(self.wid, "resume")
+        ctx, estimate = self.context()
         self.assertIsNone(ctx.node("board:review"))
         self.assertIsNone(ctx.node("plan:s001"))
+        with endpoint([response(synthetic()),confirmed.respond]) as retry:
+            board.prepare(ctx, estimate, "9:16")
+        self.assertEqual(request(retry[0])["previous_board"], bad)
+        self.assertEqual(request(retry[0])["only_fields"], [[0,"reaction_ms"]])
+        self.assertEqual(ctx.node("screenplay")["status"], "passed")
+
+    def test_pending_legacy_repair_after_restart_only_polls_then_reviews(self):
+        ctx, estimate = self.context()
+        original = dict(plan=estimate["plan"], style=estimate["style"], ratio="9:16",
+                        repair="分镜缺少动作信息，或反应早于触发事件。")
+        legacy = board.STORY_DIRECTION + board.FIRST_FRAME_DIRECTION
+        # Pin 37deecd instructions, not today's prompt.
+        self.assertEqual(sha256(legacy.encode()).hexdigest(),
+                         "feb2d8572cfaf864e0b27b202f46e3f1c50f8ed124035ec5d78b9a1170f01d30")
+        design = dict(board.BOARD, shots=[dict(board.SHOT, first_frame=board.FIRST_FRAME)])
+        task = "resp_legacy_pending"
+        with endpoint([(200, {"id":task, "status":"queued"})]), \
+                patch.object(ctx, "_poll", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            ask(ctx, "screenplay", legacy, original, design)
+        self.studio.close()
+        self.studio = Studio(self.root, self.studio.config)
+        self.addCleanup(self.studio.close)
+        with patch.object(self.studio, "_worker", return_value=None):
+            self.studio.start()
+        ctx, estimate = self.context()
+        _, completed = response(synthetic())
+        with endpoint([(200, dict(completed, id=task)), confirmed.respond]) as calls:
+            board.prepare(ctx, estimate, "9:16")
+        self.assertEqual([(row[0], row[1]) for row in calls],
+                         [("GET", "/v1/responses/"+task), ("POST", "/v1/responses")])
+        self.assertEqual(ctx.node("screenplay")["status"], "passed")
 
     def test_reviewer_rejection_still_requires_new_review(self):
         ctx, estimate = self.context()

@@ -28,7 +28,7 @@ BOARD = {"viewpoint": str, "reveal": str, "rhythm": str, "palette": str,
             {"name": str, "place": str, "want": str, "resistance": str, "action": str,
              "change": str, "map": str}], "shots": [SHOT],
          "beds": [{"kind": ("sfx", "music"), "tags": [str], "from_beat": int, "to_beat": int}]}
-DIRECTION = """
+STORY_DIRECTION = """
 你是分镜导演。忠于已确认故事和最后画面，不虚构解释或补写关键事件。全片锁定视角、何时看懂、节奏、
 风格色光与声音。每场写清谁想从谁得到什么、阻力、行动、局面变化；map 用简图文字标明地标、视线、
 起点→交接→终点。按给定画幅构图，反打或重返场景保持轴线和地标。
@@ -38,13 +38,15 @@ blocking 写入画、朝向、持物与视线；cut 写剪点、下镜接续和�
 question；cue_ms 和 reaction_ms 是镜内触发与反应时点，跨镜触发写入 cue 且时点写0，反应不能抢先。
 lines 原话逐字照用原有先后，留出自然语速和必要停顿；不把潜台词说出来，区分画中人、听者、声源、
 可见口部及说话者。对白、正常画外声用 native；独立旁白确有需要才用 narration，不能替代可见对白。
-sound_essential 标记是否有推动剧情的特定音效或配乐（不含对白）。正常 audio=true，同步中文原声、动作和环境声；明确无声才为 false。没有配乐则 music 填“无配乐”（空白等同无配乐），不得因缺少可选配乐依赖外部素材；只在确需已审外加素材时填 beds，
+sound_essential 标记是否有推动剧情的特定音效或配乐（不含对白）。正常 audio=true，同步中文原声、动作和环境声；明确无声才为 false。可选音乐留白，不得因缺少可选配乐依赖外部素材；只在确需已审外加素材时填 beds，
 指定情绪或动作标签，声画原生不叠加。剧情文字写明正确值、原意、出现时段和画面区域。
 角色、场景、道具使用唯一 name。身份含发型、服装、颜色、材质、配饰、轮廓和虚构音色策略；场景
 identity 为稳定布局。views 仅列需要的视角图，先确定背面细节；正反面地图保持一致。每镜 uses
 列真实需要的视角、约束、可变项，至少有场景，涵盖画中人。states 按资产+属性逐项记录初始和变化：
 位置、行动、道具、灯光、湿度、服饰随事件延续；首次 before 为初态，之后须衔接前值，变化要有原因。
 听者反应保留，允许有意留白、沉默或停格；不要套用固定结构。所有时间为镜内整数毫秒，未涉及列表为空。
+"""
+DIRECTION = STORY_DIRECTION + """没有配乐时 music 填“无配乐”（空白也按无配乐处理）。
 0 <= cue_ms <= reaction_ms < duration_ms，0 <= states[].at_ms < duration_ms。
 镜头结束前最后一个时点是 duration_ms - 1（如 5000 毫秒镜头最后时点为 4999），不能填 duration_ms。
 如有 repair，基于 previous_board 仅修正指出的问题，其他内容逐项原样保留；若指定 only_fields，
@@ -262,12 +264,23 @@ def _draft(ctx, facts, design, direction):
             issue = next(e for e in reversed(record["evidence"]) if e["issue"] != "ok")
             request = dict(facts, repair_of=record["version"], repair=issue["reason"],
                            previous_board=record["result"])
+            if issue.get("findings") == ["repair_scope"]:
+                # A granted retry must never take collateral changes as its new baseline.
+                prior = json.loads(record["inputs"]["input"])
+                request.update(previous_board=prior["previous_board"], repair=prior["repair"])
             if issue.get("only_fields"):
                 request["only_fields"] = issue["only_fields"]
         result = ask(ctx, "screenplay", direction, request, design)
     insist(validate(result, design), "分镜缺少必要字段，已暂停。请检查模型的结构化输出能力。", "invalid_review")
     board = deepcopy(result)  # Preserve raw evidence; normalization and derived fields are local only.
-    _check_revision(board, request)
+    try:
+        _check_revision(board, request)
+    except Problem as ex:
+        if ex.code != "repair_scope":
+            raise
+        mark(ctx, "screenplay", issue="planning", reason=ex.message, phase="local",
+             findings=["repair_scope"], only_fields=request["only_fields"])
+        raise
     # A pending legacy review must retain its exact input identity. New reviews are blind.
     legacy = ("repair" in request and "repair_of" not in request and record["status"] != "recheck")
     return board, request if legacy else facts
