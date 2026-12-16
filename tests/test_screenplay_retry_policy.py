@@ -266,3 +266,37 @@ class Planning(unittest.TestCase):
                     self.prepare()
                 self.assertEqual(len(authorized),2)
                 self.assertEqual(len(self.records()),5)
+
+    def check_granted_timing_stop(self, response_after_grant, rejected_at_review):
+        with endpoint([response(corrections(n)) for n in (3,2,1,0)]+[confirmed.respond]):
+            self.prepare()
+        ctx,_ = self.context()
+        mark(ctx,"screenplay",issue="timing",reason="预演需调整动作时间",interval=[100,200])
+        with endpoint([]),self.assertRaises(Problem) as denied:
+            self.prepare()
+        self.assertEqual(denied.exception.code,"budget")
+        self.grant()
+        self.restart()
+        with endpoint(response_after_grant) as sent,self.assertRaises(Problem) as denied:
+            self.prepare()
+        self.assertEqual((denied.exception.code,len(sent)),("budget",2 if rejected_at_review else 1))
+        self.assertEqual(len(self.records()),5)
+        self.assertEqual(len(self.records("board:review")),2 if rejected_at_review else 1)
+        self.restart()
+        self.blocked("budget")
+        with self.studio.store.tx() as db:
+            maintenance._reevaluate(db,find(db,self.wid))
+            self.assertEqual(find(db,self.wid)["block"],"budget")
+            self.assertEqual(limit(db,self.wid,"screenplay"),5)
+        with endpoint([]) as replay,self.assertRaises(Problem):
+            self.studio.action(self.wid,"resume")
+            self.prepare()
+        self.assertFalse(replay)
+
+    def test_one_late_grant_does_not_renew_after_local_failure(self):
+        self.check_granted_timing_stop([response(corrections(1))],False)
+
+    def test_one_late_grant_does_not_renew_after_review_rejection(self):
+        revised = synthetic()
+        revised["shots"][0]["description"] += "，雨滴落入水中"
+        self.check_granted_timing_stop([response(revised),review(0)],True)

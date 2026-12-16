@@ -35,6 +35,7 @@ FORM = {'story','title','style','ratio'}
 BOARD_TEXT = ('screenplay','board:review')
 BOARD_FUSE = 8
 PLANNING = digest(['planning','screenplay',None])
+BOARD_OK = digest(['ok','screenplay',None])
 BOARD_STALLED = '分镜修订没有减少问题，已暂停，未继续付费重试。请先查看分镜检查记录。'
 BOARD_LIMIT = '分镜制作已触发费用保护，进度已保留。请核对费用后再决定是否追加。'
 BOARD_MISMATCH = '现有分镜与已确认的故事或原请求不符，已保留记录，未重新提交。'
@@ -762,15 +763,30 @@ def limit(db,wid,key):
         # Once a board passes, its paid revisions remain spent. They must neither
         # buy later timing edits nor consume a future explicit one-off grant.
         paid = db.execute("""SELECT evidence FROM inspections WHERE work=? AND node='screenplay'
-                           AND passed=1 ORDER BY stamp DESC LIMIT 1""",(wid,)).fetchone()
+                           AND issue=? AND passed=1 ORDER BY stamp DESC LIMIT 1""",(wid,BOARD_OK)).fetchone()
         used = json.loads(paid[0]).get('automatic_used',{}).get(key,0) if paid else 0
         base = min(BOARD_FUSE,max(base,used,policy.get(key,0)))
     return base+extras(db,wid,key)
 
 
-def planning_progress(db,wid,prior,version,evidence):
+def planning_progress(db,wid,prior,current,evidence):
     # Error positions/check names are program-defined; mutable prose is not progress.
     old = planning_decision(db,wid)
+    # Once this board has passed independent review, a downstream revision is
+    # not a new first-round planning run. Check the recorded pass, including an
+    # inherited board retained across a duration-only reconfirmation.
+    def shooting_brief(row):
+        facts = json.loads(json.loads(row['inputs'])['input'])
+        return tuple(facts[k] for k in ('plan','style','ratio'))
+
+    brief = shooting_brief(current)
+    approved = db.execute("""SELECT v.confirmed,v.inputs FROM inspections i JOIN versions v
+            ON v.id=i.version AND v.work=i.work AND v.node=i.node
+            WHERE i.work=? AND i.node='screenplay' AND i.issue=? AND i.passed=1
+              AND v.scope='production'""",(wid,BOARD_OK))
+    after_review = old.get('after_review') or any(v['confirmed']==current['confirmed'] or
+                                                shooting_brief(v)==brief for v in approved)
+    version = current['id']
     phase, findings = evidence['phase'], evidence['findings']
     require(phase in ('local','review') and isinstance(findings,list) and findings and
             all(isinstance(f,str) and f.strip() for f in findings),
@@ -787,14 +803,20 @@ def planning_progress(db,wid,prior,version,evidence):
     else:
         decision.update(phase=phase,findings=sorted(set(findings)))
         decision.pop('stop_at',None)
+        if not after_review:
+            for key in BOARD_TEXT:
+                # One next correction, and one review of the new locally valid result.
+                decision[key] = min(BOARD_FUSE,max(3,spent(db,wid,key)-extras(db,wid,key)+1))
+    if after_review:
+        decision['after_review'] = True
         for key in BOARD_TEXT:
-            # One next correction, and one review of the new locally valid result.
-            decision[key] = min(BOARD_FUSE,max(3,spent(db,wid,key)-extras(db,wid,key)+1))
+            decision.pop(key,None)
     count = (prior['stalled']+1 if prior else 1) if stopped else 0
     db.execute('INSERT OR REPLACE INTO problems VALUES (?,?,?,?,?,0)',
                (wid,'screenplay',PLANNING,encode(decision),count))
     event(db,wid,'screenplay_decision',version=version,phase=phase,
-          findings=sorted(set(findings)),continue_repair=not stopped)
+          findings=sorted(set(findings)),continue_repair=not stopped and
+          spent(db,wid,'screenplay')<limit(db,wid,'screenplay'))
     return stopped
 
 
@@ -1150,7 +1172,7 @@ class Context:
                 prior = db.execute('SELECT * FROM problems WHERE work=? AND node=? AND issue=?',
                                    (wid,key,issue)).fetchone()
                 if planning:
-                    stopped = planning_progress(db,wid,prior,version,evidence)
+                    stopped = planning_progress(db,wid,prior,row,evidence)
                 else:
                     best = json.loads(prior['best']) if prior else {}
                     improved = bool(best and best.keys()==measurements.keys()
