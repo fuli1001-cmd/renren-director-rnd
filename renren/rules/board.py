@@ -1,10 +1,12 @@
 """Story-to-shot grammar and local checks. IDs from models never become file names."""
 from __future__ import annotations
 from collections import defaultdict
+from copy import deepcopy
+import json
 from ..director import _plain, _speech_time
 from ..errors import Problem
 from ..storage import digest
-from .contract import ask, encoded, local, mark
+from .contract import ask, encoded, local, mark, validate
 
 USE = {"asset": str, "view": str, "fixed": str, "variable": str}
 FIRST_FRAME = {"asset": str, "view": str}
@@ -36,13 +38,17 @@ blocking 写入画、朝向、持物与视线；cut 写剪点、下镜接续和�
 question；cue_ms 和 reaction_ms 是镜内触发与反应时点，跨镜触发写入 cue 且时点写0，反应不能抢先。
 lines 原话逐字照用原有先后，留出自然语速和必要停顿；不把潜台词说出来，区分画中人、听者、声源、
 可见口部及说话者。对白、正常画外声用 native；独立旁白确有需要才用 narration，不能替代可见对白。
-sound_essential 标记是否有推动剧情的特定音效或配乐（不含对白）。正常 audio=true，同步中文原声、动作和环境声；明确无声才为 false。可选音乐留白，不得因缺少可选配乐依赖外部素材；只在确需已审外加素材时填 beds，
+sound_essential 标记是否有推动剧情的特定音效或配乐（不含对白）。正常 audio=true，同步中文原声、动作和环境声；明确无声才为 false。没有配乐则 music 填“无配乐”（空白等同无配乐），不得因缺少可选配乐依赖外部素材；只在确需已审外加素材时填 beds，
 指定情绪或动作标签，声画原生不叠加。剧情文字写明正确值、原意、出现时段和画面区域。
 角色、场景、道具使用唯一 name。身份含发型、服装、颜色、材质、配饰、轮廓和虚构音色策略；场景
 identity 为稳定布局。views 仅列需要的视角图，先确定背面细节；正反面地图保持一致。每镜 uses
 列真实需要的视角、约束、可变项，至少有场景，涵盖画中人。states 按资产+属性逐项记录初始和变化：
 位置、行动、道具、灯光、湿度、服饰随事件延续；首次 before 为初态，之后须衔接前值，变化要有原因。
 听者反应保留，允许有意留白、沉默或停格；不要套用固定结构。所有时间为镜内整数毫秒，未涉及列表为空。
+0 <= cue_ms <= reaction_ms < duration_ms，0 <= states[].at_ms < duration_ms。
+镜头结束前最后一个时点是 duration_ms - 1（如 5000 毫秒镜头最后时点为 4999），不能填 duration_ms。
+如有 repair，基于 previous_board 仅修正指出的问题，其他内容逐项原样保留；若指定 only_fields，
+只可改这些字段（路径从 shots 下一级开始，数组下标从 0 开始），不得增删或重排镜头。仍返回完整分镜，不要返回差异列表。
 """
 GATE = {"findings":[{"check":str, "verdict":("supported","wrong","missing"), "at_ms":int,
                      "answer":str, "observation":str, "correction":str}]}
@@ -96,7 +102,30 @@ def inspect(ctx, key, data, checks, *, deps=(), images=(), times=(), complex=Fal
     return [a for a in answers if a["verdict"] == "wrong"]
 
 
+class BoardIssues(Problem):
+    """Keep issue identities independent of observed values and wording."""
+    def __init__(self, issues, paths):
+        super().__init__("storyboard", "；".join(issues.values()))
+        self.findings = sorted(issues)
+        self.paths = paths
+
+
+def _normalize_music(board):
+    for shot in board["shots"]:
+        insist(isinstance(shot.get("music"), str), "镜头 music 须为字符串，允许留空。")
+        if not shot["music"].strip():
+            shot["music"] = "无配乐"
+
+
 def validate_board(board, estimate):
+    _normalize_music(board)
+    issues, paths = {}, []
+
+    def fault(key, reason, *fields):
+        issues[key] = reason
+        # Only narrow, precisely located changes can be safely field-locked.
+        paths.extend(fields or (None,))
+
     cards = index_unique(board["assets"], "name")
     scenes = index_unique(board["scenes"], "name")
     for card in cards.values():
@@ -115,21 +144,34 @@ def validate_board(board, estimate):
     for i, s in enumerate(shots, 1):
         s["id"] = f"s{i:03}"
         d = s["duration_ms"]
-        insist(s["scene"] in scenes and 4000 <= d <= 15000 and d%1000 == 0,
-               "单镜必须为 4 到 15 秒整秒，且属于已知场景。")
-        insist(all(v.strip() for v in s.values() if type(v) is str)
-               and 0 <= s["cue_ms"] <= s["reaction_ms"] < d,
-               "分镜缺少动作信息，或反应早于触发事件。")
+        prefix = f"shots[{i-1}]"
+        if s["scene"] not in scenes:
+            fault(prefix+".scene", f"第{i}镜 scene 未对应已定义的场景。")
+        if not (4000 <= d <= 15000 and d%1000 == 0):
+            fault(prefix+".duration_ms", f"第{i}镜 duration_ms={d}，须为 4000 至 15000 的整千毫秒。")
+        for name, value in s.items():
+            if type(value) is str and not value.strip() and name != "scene":
+                fault(prefix+"."+name, f"第{i}镜 {name} 为空，须填明具体内容。", [i-1,name])
+        cue, reaction = s["cue_ms"], s["reaction_ms"]
+        for name, value in (("cue_ms", cue), ("reaction_ms", reaction)):
+            if not 0 <= value < d:
+                fault(prefix+"."+name+":range", f"第{i}镜 {name}={value}，须为 0 至 {d-1} 毫秒。",
+                      [i-1,name])
+        if 0 <= reaction < cue < d:
+            fault(prefix+".reaction_ms:order", f"第{i}镜 reaction_ms={reaction} 早于 cue_ms={cue}，"
+                  "反应不得早于触发。", [i-1,"cue_ms"], [i-1,"reaction_ms"])
         refs = set()
-        for ref in s["uses"]:
+        for n, ref in enumerate(s["uses"]):
             card = cards.get(ref["asset"])
-            insist(card and ref["view"] in index_unique(card["views"],"view")
-                   and all(v.strip() for v in ref.values()), "镜头没有对应的角色或视角参考。")
+            if not (card and ref["view"] in index_unique(card["views"],"view")
+                    and all(v.strip() for v in ref.values())):
+                fault(f"{prefix}.uses[{n}]", f"第{i}镜 uses[{n}] 须填满各项并对应已定义的资产及视角。")
             refs.add(ref["asset"])
-        place = scenes[s["scene"]]["place"]
-        insist(place in refs and set(s["on_screen"]) <= refs and len(s["uses"]) <= 9,
-               "镜头缺少场景或人物参考，或参考图超过单镜上限，请拆分镜头。")
-        if "first_frame" in s:
+        scene = scenes.get(s["scene"], {})
+        place = scene.get("place")
+        if (place and place not in refs) or not set(s["on_screen"]) <= refs or len(s["uses"]) > 9:
+            fault(prefix+".uses", f"第{i}镜 uses 共 {len(s['uses'])} 项，须涵盖场景和出镜人物且最多 9 项。")
+        if "first_frame" in s and scene:
             frame = s["first_frame"]
             if frame["asset"] != "" or frame["view"] != "":
                 insist(first_frame_for(s) and len(s["uses"]) == 1 and not s["on_screen"] and
@@ -138,38 +180,97 @@ def validate_board(board, estimate):
                        "道具或其他视角；请先核对供应商资产或选择已核验的渠道，尚未制作媒体。",
                        "provider_capability")
         before = 0
-        for line in s["lines"]:
+        for n, line in enumerate(s["lines"]):
             native = line["delivery"] == "native"
-            insist(line["text"].strip() and line["source"].strip() and
+            if not (line["text"].strip() and line["source"].strip() and
                    cards.get(line["speaker"],{}).get("kind") == "character"
                    and before <= line["start_ms"] < line["end_ms"] <= d-100
                    and line["end_ms"]-line["start_ms"] >= .68*_speech_time(line["text"])
                    and (not native or s["audio"]) and
-                   (not line["visible"] or (native and line["speaker"] in s["on_screen"])),
-                   "台词缺少说话人、声源或停顿，或画外音替代了可见对白。")
+                   (not line["visible"] or (native and line["speaker"] in s["on_screen"]))):
+                fault(f"{prefix}.lines[{n}]", f"第{i}镜 lines[{n}] 须有说话人、声源和正确的原声或旁白方式；"
+                      f"实际 {line['start_ms']} 至 {line['end_ms']}，须在 {before} 至 {d-100} 毫秒内并留够语速。")
             lines[s["beat"]].append(line["text"])
             before = line["end_ms"]
-        for clue in s["clues"]:
-            insist(clue["value"].strip() and clue["means"].strip()
-                   and 0 <= clue["start_ms"] < clue["end_ms"] <= d, "画面线索缺少原值或显示时点。")
-        for delta in sorted(s["states"],key=lambda a:a["at_ms"]):
+        for n, clue in enumerate(s["clues"]):
+            if not (clue["value"].strip() and clue["means"].strip()
+                    and 0 <= clue["start_ms"] < clue["end_ms"] <= d):
+                fault(f"{prefix}.clues[{n}]", f"第{i}镜 clues[{n}] 须有原值和原意；"
+                      f"实际 {clue['start_ms']} 至 {clue['end_ms']}，须在 0 至 {d} 毫秒内且结束晚于开始。")
+        for n, delta in sorted(enumerate(s["states"]), key=lambda a:a[1]["at_ms"]):
             k = (delta["asset"], delta["field"])
             old = continuity.get(k)
-            insist(k[0] in cards and all(v.strip() for v in delta.values() if type(v) is str)
-                   and 0 <= delta["at_ms"] < d and (not old or old["value"] == delta["before"]),
-                   "角色、道具或场景状态与上一镜不衔接，需核对变化的时间和原因。")
+            key = f"{prefix}.states[{n}]"
+            where = f"第{i}镜 states[{n}]"
+            if k[0] not in cards:
+                fault(key+".asset", where+".asset 未对应已定义的资产。")
+            for name, value in delta.items():
+                if type(value) is str and not value.strip():
+                    fault(key+"."+name, where+"."+name+" 为空，须填明具体内容。", [i-1,"states",n,name])
+            if not 0 <= delta["at_ms"] < d:
+                fault(key+".at_ms:range", f"{where}.at_ms={delta['at_ms']}，镜长 {d} 毫秒，"
+                      f"须为 0 至 {d-1} 毫秒。", [i-1,"states",n,"at_ms"])
+            if old and old["value"] != delta["before"]:
+                fault(key+".before:continuity", f"{where}.before 与 {old['since']} 中同一资产属性的"
+                      "最近一次 after 不一致，须衔接前值。")
             continuity[k] = {"value": delta["after"], "since":s["id"], "version":digest(delta)}
         s["state_at_cut"] = [{"asset":k[0],"field":k[1],**v} for k,v in continuity.items() if k[0] in refs]
-        s["geometry"] = scenes[s["scene"]]["map"]
+        s["geometry"] = scene.get("map")
         s["risks"] = sorted(set(s["risks"]) | ({"dialogue"} if s["lines"] else set())
                             | ({"text"} if s["clues"] else set()))
     for b in beats:
-        insist(_plain("".join(lines[b["index"]])) == _plain("".join(b["lines"])),
-               "分镜改变了已确认的台词或顺序。")
-    for bed in board["beds"]:
-        insist(bed["tags"] and 1 <= bed["from_beat"] <= bed["to_beat"] <= len(beats),
-               "配乐或音效的适用区间不正确。")
+        if _plain("".join(lines[b["index"]])) != _plain("".join(b["lines"])):
+            fault(f"beat:{b['index']}:lines", f"第{b['index']}段 lines 须逐字保留已确认的台词和顺序。")
+    for n, bed in enumerate(board["beds"]):
+        if not (bed["tags"] and 1 <= bed["from_beat"] <= bed["to_beat"] <= len(beats)):
+            fault(f"beds[{n}]", f"beds[{n}] 须有标签，起止段须在 1 至 {len(beats)} 之内且不得倒置。")
+    if issues:
+        raise BoardIssues(issues, [] if None in paths else paths)
     return shots
+
+
+def _check_revision(board, request):
+    """Reject collateral edits; never pass a merged board as the provider's own response."""
+    fields = request.get("only_fields")
+    if not fields:
+        return
+    expected = deepcopy(request["previous_board"])
+    _normalize_music(expected)
+    _normalize_music(board)
+    try:
+        for path in fields:
+            before, after = expected["shots"], board["shots"]
+            for k in path[:-1]:
+                before, after = before[k], after[k]
+            before[path[-1]] = after[path[-1]]
+    except (IndexError, KeyError, TypeError):
+        raise Problem("repair_scope", "局部修订改变了原分镜结构，已暂停，尚未制作素材。") from None
+    insist(board == expected, "局部修订改动了无关分镜内容，已暂停，尚未制作素材。", "repair_scope")
+
+
+def _draft(ctx, facts, design, direction):
+    # Studio binds requests to the confirmed story, schema and provider before returning them.
+    lookup = getattr(ctx, "screenplay_candidate", None)
+    record = lookup(facts, design) if lookup else ctx.node("screenplay")
+    request = facts
+    if record and record["status"] in {"pending", "done", "passed", "recheck"}:
+        request = json.loads(record["inputs"]["input"])
+        result = (ctx.call("screenplay", "text", record["inputs"])
+                  if record["status"] == "pending" else record["result"])
+    else:
+        if record and record["status"] == "failed":
+            issue = next(e for e in reversed(record["evidence"]) if e["issue"] != "ok")
+            request = dict(facts, repair_of=record["version"], repair=issue["reason"],
+                           previous_board=record["result"])
+            if issue.get("only_fields"):
+                request["only_fields"] = issue["only_fields"]
+        result = ask(ctx, "screenplay", direction, request, design)
+    insist(validate(result, design), "分镜缺少必要字段，已暂停。请检查模型的结构化输出能力。", "invalid_review")
+    board = deepcopy(result)  # Preserve raw evidence; normalization and derived fields are local only.
+    _check_revision(board, request)
+    # A pending legacy review must retain its exact input identity. New reviews are blind.
+    legacy = ("repair" in request and "repair_of" not in request and record["status"] != "recheck")
+    return board, request if legacy else facts
 
 
 def prepare(ctx, estimate, ratio):
@@ -179,34 +280,35 @@ def prepare(ctx, estimate, ratio):
     temporary = temporary_first_frames(ctx.config)
     design = dict(BOARD,shots=[dict(SHOT,first_frame=FIRST_FRAME)]) if temporary else BOARD
     direction = DIRECTION + (FIRST_FRAME_DIRECTION if temporary else "")
-    for _ in range(3):
-        record = ctx.node("screenplay")
-        if record and record["status"] == "failed":
-            facts["repair"] = record["evidence"][-1]["reason"]
-        elif record and record["status"] in {"done", "passed"}:
-            import json
-            previous = json.loads(record["inputs"]["input"])
-            if all(previous.get(k)==facts.get(k) for k in ("plan","style","ratio")):
-                facts = previous
-        board = ask(ctx, "screenplay", direction, facts, design)
+    remaining = {}
+    while True:
+        board, film = _draft(ctx, facts, design, direction)
+        if hasattr(ctx, "check_screenplay_repeat"):
+            ctx.check_screenplay_repeat()
         try:
             shots = validate_board(board, estimate)
+        except Problem as ex:
+            if ex.code != "storyboard":
+                raise
+            phase, reason = "local", ex.message
+            findings, fields = getattr(ex, "findings", [ex.message]), getattr(ex, "paths", [])
+        else:
             checks = ["原意、对白和结尾留白","动机和信息揭晓次序","逐镜动作、反应与剪点",
                       "场景状态、轴线和交接","参考视角和画幅可拍性","时长、自然语速和必要停顿"]
             if any(first_frame_for(shot) for shot in shots):
                 checks.append("显式首帧确实是画面开始，且没有放弃原本必需的人物、空间或道具参考")
-            problems = inspect(ctx, "board:review", {"film":facts, "board":board}, checks,
+            problems = inspect(ctx, "board:review", {"film":film, "board":board}, checks,
                 deps=["screenplay"], complex=len(board["scenes"])>1)
             if not problems:
                 break
-            reason = encoded(problems)
-        except Problem as ex:
-            if ex.code != "storyboard":
-                raise
-            reason = ex.message
-        mark(ctx, "screenplay", issue="planning", reason=reason)
-    else:
-        raise Problem("planning", "分镜仍有不一致，未开始生成素材。请检查分镜评审记录。")
+            phase, reason = "review", encoded(problems)
+            findings, fields = sorted(p["check"] for p in problems), []
+        mark(ctx, "screenplay", issue="planning", reason=reason,
+             findings=findings, phase=phase, only_fields=fields)
+        # Studio also enforces progress across restarts. Guard this loop even with a test double.
+        if phase in remaining and not set(findings) < remaining[phase]:
+            raise Problem("stalled", "分镜修订未减少问题，已暂停，尚未制作素材。")
+        remaining[phase] = set(findings)
     mark(ctx, "screenplay", reason="原文、镜序、台词、时间和状态衔接已复核。")
     _timing(estimate, sum(s["duration_ms"] for s in shots), exported=False)
     # Per-shot snapshots contain the active state values, not the entire previous film.
